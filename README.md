@@ -1,6 +1,6 @@
 # burnrate-shield
 
-![version](https://img.shields.io/badge/version-0.1.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR-blueviolet)
+![version](https://img.shields.io/badge/version-0.1.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the agent cannot override — before anything reaches the chain.
 
@@ -37,11 +37,40 @@ const d = inspectNear({ method: "ft_transfer", asset: "wrap.near",
   args: { receiver_id: "alice.near", amount: "20" }, balance: "100" }, cfg, state);
 ```
 
+## Starknet adapter
+
+`starknet-adapter.ts` maps an account multicall (`calls[]`) into `ProposedTx`s. It covers:
+- ERC-20 `transfer` / `transfer_from` / `approve`
+- account `upgrade` / `replace_class` (set_code)
+- owner and signer changes (handover)
+- StarkGate-style withdrawals (bridge)
+
+The multicall is **atomic**: it passes only if every call passes, and a blocked multicall leaves no partial state.
+
+```ts
+import { inspectStarknet } from "./starknet-adapter.js";
+const d = inspectStarknet({ account, calls, balances: { [usdc]: "1000" } }, cfg, state);
+```
+
+## Aptos adapter
+
+`aptos-adapter.ts` maps an entry-function payload into a `ProposedTx`. It covers:
+- `aptos_account::transfer` / `transfer_coins` and `coin::transfer`
+- fungible-asset transfers
+- auth-key rotation and signer/rotation capability offers (handover)
+- known bridge modules
+
+```ts
+import { inspectAptos } from "./aptos-adapter.js";
+const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArguments: [to, "120"], balance: "1000" }, cfg, state);
+```
+
 ## Tests
 ```
 npx tsx port-test.ts   # rule checks
 npx tsx fp-test.ts     # no false positives on legitimate actions
 npx tsx near-test.ts   # NEAR adapter: drain / handover / bridge / dedup all gated
+npx tsx chains-test.ts # Starknet + Aptos adapters (20 checks)
 ```
 
 ## Ecosystem
