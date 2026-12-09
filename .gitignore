@@ -1,3 +1,7 @@
 node_modules/
 .testnet-key.json
 .env
+.vercel
+
+.vercel
+.env*
