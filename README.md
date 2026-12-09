@@ -99,6 +99,9 @@ const d = await guardSwap({ inputMint, outputMint, inAmount: 10, outAmount: quot
 if (!d.allow) throw new Error(d.reason);   // d.evidence lists every figure + source
 ```
 
+### Web Swap Inspector
+`web/` is a Next.js front-end that runs these exact functions (imported, not copied) and shows each step live: Jupiter quote, CoinGecko market check with a deviation gauge, token safety, Shield policy and the verdict. `cd web && npm install && npm run dev`, then open http://localhost:3217. Deploy notes are in `web/README.md`. `guardSwapSteps()` in `price-guard.ts` returns the same decision as `guardSwap()`, plus structured per-step facts for UIs.
+
 Market data provided by [CoinGecko](https://www.coingecko.com/en/api).
 
 ## Tests
