@@ -67,6 +67,8 @@ const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArgum
 
 ## Price Guard: CoinGecko market sanity for agent swaps on Solana (new, Dec 2026)
 
+**Live app:** https://burnrate-price-guard.vercel.app (Swap Inspector: real Jupiter quotes + CoinGecko data, nothing is signed)
+
 > Built for *Long Tail: a CoinGecko API Hackathon on Solana*. **New from 1 Dec 2026:** `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`. Pre-existing: Shield core (`shield.ts`) and the chain adapters.
 
 An AI agent that trades will sign whatever quote its router returns. A poisoned route, a manipulated pool or a prompt-injected "buy this token" can cost it half the trade or the whole position. Shield core only saw the slippage number the agent itself reported. Price Guard recomputes it from independent market data before the agent signs:
