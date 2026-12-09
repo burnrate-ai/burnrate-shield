@@ -65,12 +65,49 @@ import { inspectAptos } from "./aptos-adapter.js";
 const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArguments: [to, "120"], balance: "1000" }, cfg, state);
 ```
 
+## Price Guard: CoinGecko market sanity for agent swaps on Solana (new, Dec 2026)
+
+> Built for *Long Tail: a CoinGecko API Hackathon on Solana*. **New from 1 Dec 2026:** `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`. Pre-existing: Shield core (`shield.ts`) and the chain adapters.
+
+An AI agent that trades will sign whatever quote its router returns. A poisoned route, a manipulated pool or a prompt-injected "buy this token" can cost it half the trade or the whole position. Shield core only saw the slippage number the agent itself reported. Price Guard recomputes it from independent market data before the agent signs:
+
+1. **Quote vs market.** Value in and value out at CoinGecko onchain prices. A quote more than 3% below market (configurable) is blocked.
+2. **What you are buying.** For non-trusted output tokens: pool liquidity (`total_reserve_in_usd`), live mint authority, live freeze authority, honeypot flag, top-10 holder concentration (CoinGecko token info).
+3. **Wallet policy.** Shield core then runs on the measured deviation: provenance (was this swap requested by the owner, or by text the agent read?), per-swap size cap, session velocity.
+
+Every decision returns `evidence`: each figure, and the CoinGecko endpoint it came from. No data means **BLOCK** (fail-closed) unless you opt into `failOpen`.
+
+### How CoinGecko API is used
+- `GET /onchain/simple/networks/solana/token_price/{mints}?include_total_reserve_in_usd=true`: market price of both legs + liquidity of the output token.
+- `GET /onchain/networks/solana/tokens/{mint}/info`: `mint_authority`, `freeze_authority`, `is_honeypot`, `holders.distribution_percentage.top_10`, `gt_score`, `decimals`.
+
+### How Solana is used
+- Live swap quotes from Jupiter (`lite-api.jup.ag`) for any Solana mint pair; amounts converted with on-chain decimals.
+- Safety rules are Solana-specific: SPL mint and freeze authorities.
+- Exposed as an MCP tool, so Solana agents (Claude Code, Cursor, Solana Agent Kit via MCP) call `check_swap` before they sign.
+
+### Use
+```bash
+cp .env.example .env            # put your COINGECKO_API_KEY there
+npx tsx price-guard-test.ts      # 15 offline checks, real CoinGecko response shapes
+claude mcp add burnrate-price-guard -e COINGECKO_API_KEY=$COINGECKO_API_KEY -- npx tsx "$PWD/price-guard-mcp.ts"
+```
+```ts
+import { coingecko, guardSwap } from "./price-guard.js";
+const d = await guardSwap({ inputMint, outputMint, inAmount: 10, outAmount: quoted, amountRaw, balance, provenance: "user" },
+                          shieldCfg, state, { maxDeviationBps: 300 }, coingecko({ apiKey: process.env.COINGECKO_API_KEY }));
+if (!d.allow) throw new Error(d.reason);   // d.evidence lists every figure + source
+```
+
+Market data provided by [CoinGecko](https://www.coingecko.com/en/api).
+
 ## Tests
 ```
 npx tsx port-test.ts   # rule checks
 npx tsx fp-test.ts     # no false positives on legitimate actions
 npx tsx near-test.ts   # NEAR adapter: drain / handover / bridge / dedup all gated
 npx tsx chains-test.ts # Starknet + Aptos adapters (20 checks)
+npx tsx price-guard-test.ts # CoinGecko price guard (15 checks)
 ```
 
 ## Ecosystem

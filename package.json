@@ -2,6 +2,8 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.68.0",
     "@coinbase/agentkit": "^0.10.4",
-    "viem": "^2.21.55"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "viem": "^2.21.55",
+    "zod": "^4.6.7"
   }
 }

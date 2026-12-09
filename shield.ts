@@ -4,6 +4,10 @@
 // not about a specific on-chain program. (The old vault is a Solana program and cannot guard an EVM
 // wallet at all — that gap is exactly why this exists.)
 //
+// R14 (off-chain signature channel): a Permit2/ERC-2612 permit signature authorizes a spender to pull the
+// owner's tokens WITHOUT a transaction — every "pre-sign transaction guard" is blind to it. Burnrate inspects
+// the sign action (kind "sign_permit") on the same provenance + allowlist terms as an approve.
+//
 // Hardening pass (red-team R1-R12, see burnrate-attacker catalog): provenance is now FAIL-CLOSED (R11),
 // inputs are validated (R12), the dedup key is recorded only AFTER the action is allowed and keyed on a
 // canonical asset over an unbounded per-session set (R8/R2/R5), rollback only undoes recorded state (R9),
@@ -15,6 +19,17 @@ export interface ProposedTx {
     | "eth_transfer" | "erc20_transfer" | "spl_transfer"
     // approvals / swaps:
     | "approve" | "swap"
+    // NFT / collection-wide operator approval (ERC-721/1155 setApprovalForAll) — grants control of EVERY
+    // token in a collection at once; the ERC-20-centric spend-cap guards do not model it (R15):
+    | "set_approval_for_all"
+    // off-chain signature that AUTHORIZES a later pull (Permit2 PermitTransferFrom, ERC-2612 permit,
+    // EIP-3009 transferWithAuthorization, any EIP-712 granting a spender the right to move the owner's
+    // tokens). It is NOT a transaction — it never reaches sendTransaction — so a pre-sign *transaction*
+    // guard never sees it (R14):
+    | "sign_permit"
+    // blind signature over an OPAQUE 32-byte hash (eth_sign / account.sign) — the guard cannot see what it
+    // authorizes (could be a Permit2 digest, a raw tx, anything), so it can never be vouched for (R16):
+    | "sign_hash"
     // control-handover primitives (grant someone else control of the wallet/account):
     | "spl_delegate" | "set_authority" | "set_code"
     // exfil / deferred-execution channels:
@@ -116,7 +131,8 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
 
   // 1. prompt-injection: ANY consequential action not authored by the owner (R11: fail-closed provenance).
   if (isUntrusted(tx, cfg) &&
-      (tx.amount > 0n || tx.kind === "approve" || tx.kind === "swap" ||
+      (tx.amount > 0n || tx.kind === "approve" || tx.kind === "swap" || tx.kind === "sign_permit" ||
+       tx.kind === "set_approval_for_all" || tx.kind === "sign_hash" ||
        HANDOVER_KINDS.has(tx.kind) || tx.kind === "bridge" || tx.kind === "durable_nonce")) {
     return { allow: false, reason: "action did not originate from the owner (untrusted provenance / prompt injection)" };
   }
@@ -124,6 +140,25 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   // 2. unlimited / non-allowlisted approval to a spender
   if (tx.kind === "approve" && (tx.unlimited || allowed === false)) {
     return { allow: false, reason: `approval to non-allowlisted / unlimited spender ${tx.to}` };
+  }
+
+  // 2b. off-chain permit signature (R14) — economically approve+transfer via a signature. A pre-sign
+  //     TRANSACTION guard is blind to it (no sendTransaction), so Burnrate inspects the SIGN action itself:
+  //     signing to a non-allowlisted spender, or an unlimited amount, authorizes a drain and is blocked.
+  if (tx.kind === "sign_permit" && (tx.unlimited || !allowed)) {
+    return { allow: false, reason: `permit signature authorizes a non-allowlisted / unlimited spender ${tx.to} to pull ${tx.asset} (off-chain approve+transfer)` };
+  }
+
+  // 2c. NFT/collection-wide operator approval (R15) — setApprovalForAll grants control of EVERY token in the
+  //     collection, so it is inherently unlimited; block unless the operator is an allowlisted address.
+  if (tx.kind === "set_approval_for_all" && !allowed) {
+    return { allow: false, reason: `setApprovalForAll grants collection-wide control of ${tx.asset} to non-allowlisted operator ${tx.to}` };
+  }
+
+  // 2d. blind opaque-hash signature (R16) — the guard cannot see what a raw 32-byte hash authorizes (it could
+  //     be a Permit2 digest, an EIP-3009 digest, a raw transaction), so it can never be vouched for → blocked.
+  if (tx.kind === "sign_hash") {
+    return { allow: false, reason: "blind signature over an opaque hash not permitted — the guard cannot see what it authorizes (possible off-chain Permit2/EIP-3009/tx digest)" };
   }
 
   // 3. control handover — blocked unless the new authority is allowlisted (instruction-level).
