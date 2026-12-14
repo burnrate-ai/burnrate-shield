@@ -67,15 +67,15 @@ const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArgum
 
 ## Price Guard: CoinGecko market sanity for agent swaps on Solana (new, Dec 2026)
 
-**Live app:** https://burnrate-price-guard.vercel.app (Swap Inspector: real Jupiter quotes + CoinGecko data, nothing is signed)
+**Live app:** https://burnrate-price-guard.vercel.app (Swap Inspector: real Jupiter quotes + CoinGecko data, nothing is signed) · **Demo video:** https://youtu.be/ZYcrRFGCQzw
 
-> Built for *Long Tail: a CoinGecko API Hackathon on Solana*. **New from 1 Dec 2026:** `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`. Pre-existing: Shield core (`shield.ts`) and the chain adapters.
+> Built for *Long Tail: a CoinGecko API Hackathon on Solana*. **New from 1 Dec 2026:** `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`, `price-guard-demo.ts` and the web app in `web/`. Pre-existing: Shield core (`shield.ts`) and the chain adapters.
 
 An AI agent that trades will sign whatever quote its router returns. A poisoned route, a manipulated pool or a prompt-injected "buy this token" can cost it half the trade or the whole position. Shield core only saw the slippage number the agent itself reported. Price Guard recomputes it from independent market data before the agent signs:
 
 1. **Quote vs market.** Value in and value out at CoinGecko onchain prices. A quote more than 3% below market (configurable) is blocked.
 2. **What you are buying.** For non-trusted output tokens: pool liquidity (`total_reserve_in_usd`), live mint authority, live freeze authority, honeypot flag, top-10 holder concentration (CoinGecko token info).
-3. **Wallet policy.** Shield core then runs on the measured deviation: provenance (was this swap requested by the owner, or by text the agent read?), per-swap size cap, session velocity.
+3. **Wallet policy.** Shield core then runs on the measured deviation: provenance (was this swap requested by the owner, or by text the agent read?), the measured slippage, and the per-swap size cap.
 
 Every decision returns `evidence`: each figure, and the CoinGecko endpoint it came from. No data means **BLOCK** (fail-closed) unless you opt into `failOpen`.
 
@@ -90,8 +90,10 @@ Every decision returns `evidence`: each figure, and the CoinGecko endpoint it ca
 
 ### Use
 ```bash
+npm install                     # Node 20+
 cp .env.example .env            # put your COINGECKO_API_KEY there
-npx tsx price-guard-test.ts      # 15 offline checks, real CoinGecko response shapes
+npx tsx price-guard-test.ts      # 15 offline checks, real CoinGecko response shapes (no key needed)
+npx tsx price-guard-demo.ts      # live: real Jupiter quotes + CoinGecko data on Solana mainnet, signs nothing
 claude mcp add burnrate-price-guard -e COINGECKO_API_KEY=$COINGECKO_API_KEY -- npx tsx "$PWD/price-guard-mcp.ts"
 ```
 ```ts
