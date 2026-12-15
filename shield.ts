@@ -52,14 +52,14 @@ export interface ProposedTx {
 }
 
 export interface ShieldConfig {
-  allowlist: Set<string>;    // lower-cased destinations the owner pre-approved
+  allowlist: Set<string>;    // destinations the owner pre-approved (see addressKey for how spellings are matched)
   maxFractionBps: number;    // block a single transfer >= this share of balance to a non-allowlisted dest (bps)
   maxSlippageBps?: number;   // block a swap whose slippage exceeds this (bps). Default 300 (3%).
   velocityCapBps?: number;   // block once cumulative non-allowlisted outflow this session reaches
                              //           this share of the session-start balance (bps). Default 5000 (50%).
   dedupWindow?: number;      // idempotency: >0 enables guard-owned dedup for this session (unbounded within the
                              //           session — no eviction, so a flood of blocked txs can't flush it). 0 disables.
-  recurringPayees?: Set<string>; // lower-cased payees the OWNER pre-authorized for repeat payments
+  recurringPayees?: Set<string>; // payees the OWNER pre-authorized for repeat payments
                              //           (the ONLY way an identical repeat is allowed — the agent cannot opt in).
   strictAllowlist?: boolean; // ANY transfer to a payee not on the allowlist (and not a recurring payee)
                              //           is blocked outright. ON BY DEFAULT. Set `false` for a general wallet.
@@ -68,6 +68,8 @@ export interface ShieldConfig {
                              //           Undefined = off (allowlisted payees are unbounded, the legacy behavior).
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
+  maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
+                             //           slippage) is summed per input asset. Default 500 = 5% of its largest balance seen.
   trustedProvenances?: Set<string>; // R11: labels treated as owner-authored. Default {"user","owner"}. Anything
                              //           else that is EXPLICITLY set is treated as untrusted (fail-closed).
 }
@@ -81,6 +83,8 @@ export interface ShieldState {
   perAsset?: Map<string, { start: bigint; moved: bigint }>; // AUDIT-3: velocity ledger per canonical asset. `start` is
                                 // the balance of THAT asset when the session first saw it; `moved` is the allowed
                                 // non-allowlisted outflow of that asset. Raw units of different assets are never summed.
+  swapLoss?: Map<string, { peak: bigint; used: bigint }>;  // per input asset: accepted worst-case swap loss
+  fees?: Map<string, { peak: bigint; used: bigint }>;      // per chain: network fees accepted by the decoders
 }
 
 // R13: cap the dedup window so a long session (or a flood of allowlisted distinct-amount pays, which skip the
@@ -110,9 +114,18 @@ export const KNOWN_KINDS: ReadonlySet<string> = new Set<string>([
 // the owner can edit the Set mid-session, and a stale copy would keep a removed payee allowed.
 function inSet(set: Set<string> | undefined, dest: string): boolean {
   if (!set) return false;
-  if (set.has(dest)) return true;
-  for (const x of set) if (String(x).trim().toLowerCase() === dest) return true;
+  const want = addressKey(dest);
+  for (const x of set) if (addressKey(String(x)) === want) return true;
   return false;
+}
+
+// The form two spellings of ONE address share. Hex (EVM, Starknet, Aptos) ignores case and zero padding; names ignore
+// case. Base58 (Solana) is case-sensitive: a different case is a different account, so it is compared exactly.
+export function addressKey(a: string): string {
+  const s = a.trim();
+  if (/^0x[0-9a-f]+$/i.test(s)) return "0x" + s.slice(2).toLowerCase().replace(/^0+(?=.)/, "");
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return s;
+  return s.toLowerCase();
 }
 
 // AUDIT-2: a mis-typed or missing limit must not silently disable its rule (NaN / undefined compare false).
@@ -120,7 +133,7 @@ function configError(cfg: ShieldConfig): string | null {
   const bps = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   if (!cfg || !(cfg.allowlist instanceof Set)) return "allowlist must be a Set";
   if (!bps(cfg.maxFractionBps)) return "maxFractionBps must be a finite number >= 0";
-  for (const k of ["maxSlippageBps", "velocityCapBps", "trustedMaxFractionBps", "maxSwapFractionBps", "dedupWindow"] as const) {
+  for (const k of ["maxSlippageBps", "velocityCapBps", "trustedMaxFractionBps", "maxSwapFractionBps", "maxSwapLossBps", "dedupWindow"] as const) {
     if (cfg[k] != null && !bps(cfg[k])) return `${k} must be a finite number >= 0`;
   }
   return null;
@@ -128,7 +141,7 @@ function configError(cfg: ShieldConfig): string | null {
 
 // Canonicalize an asset label so "USDC", "usdc", "USDC " and fullwidth forms map to one dedup key (R5).
 function canonAsset(a: string): string { return (a ?? "").normalize("NFKC").trim().toLowerCase(); }
-function payKeyOf(tx: ProposedTx): string { return `${tx.to.toLowerCase()}|${canonAsset(tx.asset)}|${tx.amount}`; }
+function payKeyOf(tx: ProposedTx): string { return `${addressKey(tx.to)}|${canonAsset(tx.asset)}|${tx.amount}`; }
 
 // Is this instruction NOT owner-authored? FAIL-CLOSED (R11): only labels in trustedProvenances (default
 // {"user","owner"}) are trusted; any OTHER explicitly-set label ("untrusted_data", "tool", "", a typo, …)
@@ -144,7 +157,7 @@ function isUntrusted(tx: ProposedTx, cfg: ShieldConfig): boolean {
 // `seen` (fabricated, already-rolled-back, or never-allowed) is a no-op and NEVER moves movedOut. The caller
 // must invoke this only on a genuine send failure (that remains an integration-contract obligation).
 export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfig): void {
-  const dest = tx.to.toLowerCase();
+  const dest = tx.to;
   const payKey = payKeyOf(tx);
   if (!state.seen.has(payKey)) return;            // not a recorded pay → nothing to undo (R9)
   state.seen.delete(payKey);
@@ -167,7 +180,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   if (!KNOWN_KINDS.has(tx.kind)) {
     return { allow: false, reason: `unknown action kind '${String(tx.kind)}' — not in the shield vocabulary, refused (fail-closed)` };
   }
-  const dest = tx.to.trim().toLowerCase();
+  const dest = tx.to;
   const allowed = inSet(cfg.allowlist, dest);
   const recurring = inSet(cfg.recurringPayees, dest);
   const maxSlip = cfg.maxSlippageBps ?? 300;
@@ -250,6 +263,12 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     if (cfg.maxSwapFractionBps != null && overFraction(tx, cfg.maxSwapFractionBps)) {
       return { allow: false, reason: `swap blocked: input ${(cfg.maxSwapFractionBps / 100).toFixed(1)}%+ of balance exceeds the per-swap cap` };
     }
+    if (state) {
+      const loss = (tx.amount * BigInt(Math.ceil(Math.max(0, slip))) + 9999n) / 10000n, capBps = cfg.maxSwapLossBps ?? 500;
+      if (!spend(state.swapLoss ??= new Map(), canonAsset(tx.asset), loss, tx.balance, peak => peak * BigInt(Math.floor(capBps)) / 10000n)) {
+        return { allow: false, reason: `swap blocked: accepted slippage this session would exceed ${(capBps / 100).toFixed(1)}% of ${tx.asset}` };
+      }
+    }
   }
 
   // 7. transfers — trusted ceiling, dedup (record only on allow), strict allowlist, drain + velocity.
@@ -318,6 +337,15 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
 
   return { allow: true, reason: "within policy" };
+}
+
+// Charge `cost` to a session budget sized by the largest balance seen. Records nothing when it does not fit.
+export function spend(book: Map<string, { peak: bigint; used: bigint }>, key: string, cost: bigint, balance: bigint, budget: (peak: bigint) => bigint): boolean {
+  const e = book.get(key) ?? { peak: 0n, used: 0n };
+  const peak = balance > e.peak ? balance : e.peak, used = e.used + cost;
+  if (used > budget(peak)) return false;
+  book.set(key, { peak, used });
+  return true;
 }
 
 // amount >= bps-share of balance? (shared by the trusted ceiling and the swap cap)

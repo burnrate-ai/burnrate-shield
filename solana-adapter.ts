@@ -15,6 +15,7 @@ export interface SolanaContext {
   tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint }>;
   lookupTables?: Record<string, string[]>;              // resolved address lookup tables used by the transaction
   maxPriorityFeeLamports?: bigint;                      // default 0.01 SOL
+  maxSessionFeeLamports?: bigint;                       // all fees in one state, default 20% of the SOL balance
 }
 export interface SolInstruction { programId: string; accounts: string[]; data: Uint8Array; }
 
@@ -27,6 +28,7 @@ const MEMO = new Set(["MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJR
 
 const ATA_RENT = 2_039_280n;                             // rent of a 165-byte token account; Token-2022 accounts can cost more
 
+const WSOL = new Set(["So11111111111111111111111111111111111111112", "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP"]);   // Token, Token-2022
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function base58(b: Uint8Array): string {
   let n = 0n, s = "";
@@ -117,6 +119,17 @@ function parseV1(r: Reader) {
   return { version: "1", priorityFee, signers: keys.slice(0, signers), instructions };
 }
 
+// Without an explicit limit the runtime grants at most 200,000 compute units per instruction, 1.4M in total.
+function priorityFeeOf(t: { instructions: SolInstruction[]; priorityFee?: bigint }): bigint {
+  if (t.priorityFee != null) return t.priorityFee;
+  let price = 0n, limit: bigint | undefined;
+  for (const { programId, data: d } of t.instructions) if (programId === BUDGET) {
+    if (d[0] === 3) price = uint(d, 1, 8); else if (d[0] === 2) limit = uint(d, 1, 4);
+  }
+  const n = BigInt(t.instructions.filter(i => i.programId !== BUDGET).length) * 200_000n;
+  return (price * (limit ?? (n < 1_400_000n ? n : 1_400_000n)) + 999_999n) / 1_000_000n;
+}
+
 export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext): ProposedTx[] {
   const { signers, instructions, priorityFee } = parseSolanaTransaction(raw, ctx.lookupTables);
   if (!signers.includes(ctx.wallet)) throw new Error("the wallet is not a signer of this transaction");
@@ -126,25 +139,30 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   // An associated-token-account instruction names the owner, and the program itself rejects a wrong address.
   for (const ix of instructions) if (ix.programId === ATA && (ix.data.length === 0 || ix.data[0] <= 1)) {
     const [, ata, owner, mint] = ix.accounts;
-    if (ata && owner && mint && !known.has(ata)) known.set(ata, { owner, mint, amount: 0n });
+    if (ata && owner && mint && !known.has(ata)) {
+      known.set(ata, { owner, mint, amount: ix.data[0] === 1 ? undefined : 0n });   // an idempotent create may hit an existing account
+    }
   }
+  const added = new Map<string, bigint>();              // what this transaction has already put into the wallet's own accounts
+  const credit = (a: string, n: bigint) => { added.set(a, (added.get(a) ?? 0n) + n); };
   const sol = { asset: "SOL", balance: ctx.solBalance, provenance };
   const paySol = (from: string, to: string, amount: bigint) => {
     if (to === wallet) return;                          // inbound, or to itself
+    const acct = known.get(to);
+    if (from === wallet && acct?.owner === wallet && WSOL.has(acct.mint)) {                // wrapping: still the wallet's SOL
+      if (amount > ctx.solBalance) throw new Error("wraps more than the SOL balance");
+      return credit(to, amount);
+    }
     out.push({ kind: "spl_transfer", to, amount, ...sol });
   };
   const handover = (kind: ProposedTx["kind"], to: string, asset: string) => out.push({ kind, to, asset, amount: 0n, balance: 0n, provenance });
 
   const rent = new Map<string, bigint>();               // owner -> rent the wallet pays for accounts it will not own
-  let cuPrice = 0n, cuLimit = 1_400_000n;
   for (const ix of instructions) {
     const { programId: p, data: d } = ix;
     const acc = (i: number) => { const a = ix.accounts[i]; if (!a) throw new Error("instruction is missing accounts"); return a; };
 
-    if (p === BUDGET) {
-      if (d[0] === 3) cuPrice = uint(d, 1, 8); else if (d[0] === 2) cuLimit = uint(d, 1, 4);
-      continue;
-    }
+    if (p === BUDGET) continue;                         // see priorityFeeOf
     if (MEMO.has(p)) continue;
 
     if (p === ATA) {
@@ -173,26 +191,36 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     }
 
     if (p === TOKEN || p === TOKEN22) {
+      const held = (a: string) => (known.get(a)?.amount ?? 0n) + (added.get(a) ?? 0n);
+      const delegate = (to: string) => {                  // same rule as an EVM approval: never more than the account holds
+        if (uint(d, 1, 8) > held(acc(0))) throw new Error("delegated amount exceeds the known balance of the token account");
+        handover("spl_delegate", to, asset(acc(0)));
+      };
       const ownerOf = (a: string) => known.get(a)?.owner ?? a;
       const move = (src: string, dst: string, amount: bigint, mint?: string) => {
         const s = known.get(src);
         if (!s) throw new Error(`token account ${src} was not resolved`);
         if (mint && s.mint !== mint) throw new Error("mint does not match the source account");
         const to = ownerOf(dst);
-        if (to === wallet) return;
-        out.push({ kind: "spl_transfer", to, asset: s.mint, amount, balance: s.amount ?? 0n, provenance });
+        if (to === wallet) return credit(dst, amount);
+        out.push({ kind: "spl_transfer", to, asset: s.mint, amount, balance: held(src), provenance });
       };
       const asset = (a: string) => known.get(a)?.mint ?? a;
       switch (d[0]) {
         case 3: move(acc(0), acc(1), uint(d, 1, 8)); continue;
         case 12: move(acc(0), acc(2), uint(d, 1, 8), acc(1)); continue;
-        case 4: handover("spl_delegate", acc(1), asset(acc(0))); continue;
-        case 13: handover("spl_delegate", acc(2), asset(acc(0))); continue;
+        case 4: delegate(acc(1)); continue;
+        case 13: delegate(acc(2)); continue;
         case 5: out.push({ kind: "approve", to: "revoke", asset: asset(acc(0)), amount: 0n, balance: 0n, revoke: true, provenance }); continue;
         case 6: handover("set_authority", d[2] === 1 ? base58(d.subarray(3, 35)) : "none", asset(acc(0))); continue;
         case 8: case 15: move(acc(0), "burn:" + acc(1), uint(d, 1, 8), acc(1)); continue;
         case 9: {                                                            // CloseAccount: rent (all SOL for wSOL) goes to acc(1)
-          if (acc(1) !== wallet) handover("set_authority", acc(1), asset(acc(0)));
+          if (acc(1) === wallet) continue;
+          const s = known.get(acc(0));
+          if (!s || (WSOL.has(s.mint) && s.amount == null)) throw new Error(`token account ${acc(0)} was not resolved`);
+          const lamports = ATA_RENT + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
+          if (ownerOf(acc(1)) === wallet) { credit(acc(1), lamports); continue; }    // into another account of the wallet
+          out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: lamports, ...sol, balance: ctx.solBalance + lamports });
           continue;
         }
         case 1: case 16: case 17: case 18: case 22: continue;                // initialize account, sync native: move nothing
@@ -204,10 +232,14 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     out.push({ kind: "contract_call", to: p, amount: 0n, ...sol });
   }
   for (const [owner, lamports] of rent) paySol(wallet, owner, lamports);
-  const fee = priorityFee ?? cuPrice * cuLimit / 1_000_000n;
+  const fee = priorityFeeOf({ instructions, priorityFee });
   if (fee > (ctx.maxPriorityFeeLamports ?? 10_000_000n)) throw new Error(`priority fee of ${fee} lamports exceeds the fee cap`);
   return out;
 }
 
 export const inspectSolanaTx = (raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } =>
-  inspectAll(() => solanaToProposedTxs(raw, ctx), ctx.provenance, cfg, state);
+  inspectAll(() => solanaToProposedTxs(raw, ctx), ctx.provenance, cfg, state, () => {
+    const t = parseSolanaTransaction(raw, ctx.lookupTables);
+    const amount = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;      // the first signer pays
+    return { chain: "solana", amount, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
+  });

@@ -18,6 +18,7 @@ export interface StarknetRequest {
   account: string;                      // the agent's account address (self-calls = account admin)
   calls: StarknetCall[];
   balances: Record<string, string>;     // lower-cased token address -> balance (base units)
+  erc20s?: string[];                    // tokens the integrator KNOWS are ERC-20: approve(x, 0) is a revoke only on these
   provenance?: "user" | "untrusted_data" | string;
   bridgeContracts?: string[];           // known bridge contracts (StarkGate etc.)
   tokenSymbols?: Record<string, string>;// optional pretty names for assets
@@ -34,7 +35,6 @@ export function normFelt(v: unknown): string {
 const lc = (s: unknown) => normFelt(s);
 const big = (v: string | number | bigint | undefined) => BigInt(v ?? 0);
 const u256 = (low: any, high: any) => big(low) + (big(high) << 128n);
-const MAX_U128 = (1n << 128n) - 1n;
 
 const ADMIN_HANDOVER = new Set([
   "change_owner", "set_public_key", "change_signer", "change_guardian", "change_guardian_backup",
@@ -49,6 +49,7 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
   const out: ProposedTx[] = [];
   const bridges = new Set((r.bridgeContracts ?? []).map(lc));
   const acct = lc(r.account);
+  const erc20s = new Set((r.erc20s ?? []).map(lc));
   const balances: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.balances ?? {})) balances[lc(k)] = v;
   for (const c of r.calls) {
@@ -67,8 +68,9 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
       if (SELF_READONLY.has(ep)) continue;
       // AUDIT-S2/S3/S4: EVERY other self-call is account administration (signer/guardian/owner change in any
       // spelling — setPublicKey, escape_owner, trigger_escape_*, session keys — or execute_from_outside*, whose
-      // nested calls this adapter does not decode). Default-deny: treat as a control handover.
-      out.push({ kind: "set_authority", to: lc(c.calldata[0] ?? ep) || ep, asset: "account", amount: 0n, ...base });
+      // nested calls this adapter does not decode). Default-deny: treat as a control handover. The calldata layout
+      // is unknown, so an allowlisted address in the first felt proves nothing.
+      out.push({ kind: "set_authority", to: "self-call:" + ep, asset: "account", amount: 0n, ...base });
       continue;
     }
 
@@ -85,10 +87,15 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
       const spender = lc(String(c.calldata[0] ?? ""));
       const lowV = big(c.calldata[1]); const highV = big(c.calldata[2]);
       const amount = u256(lowV, highV);
-      const unlimited = lowV === MAX_U128 && highV === MAX_U128;
-      // approve(spender, 0) removes an ERC-20 allowance but GRANTS token id 0 on an NFT: only trust a known ERC-20
-      const revoke = ep === "approve" && amount === 0n && target in balances;
+      const unlimited = amount > bal;                     // more than the account holds, as in the EVM decoder
+      // approve(spender, 0) removes an ERC-20 allowance but GRANTS token id 0 on an NFT: a listed balance
+      // does not tell the two apart, so the integrator has to name the ERC-20s
+      const revoke = ep === "approve" && amount === 0n && erc20s.has(target);
       out.push({ kind: "approve", to: spender, asset, amount, unlimited, revoke, ...base });
+      continue;
+    }
+    if ((ep === "decrease_allowance" || ep === "decreaseAllowance") && erc20s.has(target)) {
+      out.push({ kind: "approve", to: lc(String(c.calldata[0] ?? "")), asset, amount: 0n, revoke: true, ...base });
       continue;
     }
     if (bridges.has(target) || BRIDGE_ENTRYPOINTS.has(ep)) {

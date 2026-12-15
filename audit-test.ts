@@ -91,7 +91,7 @@ t("near: undecodable amount refused, not thrown", n({ method: "ft_transfer", arg
 const USDC = "0x053c91253bc9682c04929ca02ed00b3e423f6710d2ee7e0d5ebb06f3ecf368a8";
 const ACC = "0x04a11ce0000000000000000000000000000000000000000000000000000000aa";
 const scfg = (): ShieldConfig => ({ allowlist: new Set(["0xbeef", normFelt("0x00dead")]), maxFractionBps: 2500 });
-const sn = (calls: any[], prov?: string, cfg = scfg()) => inspectStarknet({ account: ACC, calls, balances: { [USDC.toUpperCase().replace("0X", "0x")]: "1000" }, provenance: prov }, cfg, newState(1000n));
+const sn = (calls: any[], prov?: string, cfg = scfg()) => inspectStarknet({ account: ACC, calls, balances: { [USDC.toUpperCase().replace("0X", "0x")]: "1000" }, erc20s: [USDC], provenance: prov }, cfg, newState(1000n));
 t("normFelt: padded, unpadded, decimal and bigint agree", normFelt("0x00A11CE") === normFelt("0xa11ce") && normFelt(659918n) === normFelt("0xa11ce") && normFelt("659918") === "0xa11ce", true);
 t("starknet: upgrade via unpadded self address refused", sn([{ contractAddress: "0x4a11ce0000000000000000000000000000000000000000000000000000000aa", entrypoint: "upgrade", calldata: ["0xe"] }]).allow, false);
 t("starknet: setPublicKey (camelCase) refused", sn([{ contractAddress: ACC, entrypoint: "setPublicKey", calldata: ["0x1"] }]).allow, false);
@@ -102,6 +102,16 @@ t("starknet: unknown router call refused (strict)", sn([{ contractAddress: "0xr0
 t("starknet: unknown call to allowlisted contract allowed", sn([{ contractAddress: "0x0BEEF", entrypoint: "deposit", calldata: [] }]).allow, true);
 t("starknet: transfer to padded form of an allowlisted payee allowed", sn([{ contractAddress: USDC, entrypoint: "transfer", calldata: ["0x0000dead", 10, 0] }]).allow, true);
 t("starknet: approve(attacker, 0) = revoke allowed", sn([{ contractAddress: USDC, entrypoint: "approve", calldata: ["0xa77", 0, 0] }]).allow, true);
+t("starknet: approve(attacker, 0) on a listed balance not named as an ERC-20 is not a revoke", inspectStarknet({ account: ACC, provenance: "user", balances: { "0x5555": "3" },
+  calls: [{ contractAddress: "0x5555", entrypoint: "approve", calldata: ["0xbad", 0, 0] }] }, scfg(), newState(0n)).allow, false);
+t("allowlist: zero-padded hex entry matches", inspectStarknet({ account: ACC, provenance: "user", balances: { [USDC]: "1000" },
+  calls: [{ contractAddress: USDC, entrypoint: "transfer", calldata: ["0x0123", 10, 0] }] }, { allowlist: new Set(["0x00000123"]), maxFractionBps: 5000 }, newState(0n)).allow, true);
+t("allowlist: hex entry in another letter case matches", inspect({ kind: "eth_transfer", to: "0xabcdef", asset: "ETH", amount: 1n, balance: 100n }, { allowlist: new Set(["0xABCDEF"]), maxFractionBps: 5000 }).allow, true);
+t("starknet: self-call with an allowlisted first felt refused", sn([{ contractAddress: ACC, entrypoint: "replace_signer", calldata: ["0xdead", "0xbad"] }]).allow, false);
+t("starknet: approve above the balance refused", sn([{ contractAddress: USDC, entrypoint: "approve", calldata: ["0xdead", 1001, 0] }]).allow, false);
+t("starknet: approve within the balance allowed", sn([{ contractAddress: USDC, entrypoint: "approve", calldata: ["0xdead", 1000, 0] }]).allow, true);
+t("starknet: decrease_allowance on a named ERC-20 allowed", sn([{ contractAddress: USDC, entrypoint: "decrease_allowance", calldata: ["0xa77", 5, 0] }]).allow, true);
+t("starknet: decrease_allowance on an unknown contract refused", sn([{ contractAddress: "0x5555", entrypoint: "decrease_allowance", calldata: ["0xa77", 5, 0] }]).allow, false);
 t("starknet: approve(attacker, 5) refused", sn([{ contractAddress: USDC, entrypoint: "approve", calldata: ["0xa77", 5, 0] }]).allow, false);
 
 // --- Aptos

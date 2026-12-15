@@ -34,6 +34,22 @@ t("evm transferFrom to attacker", evm({ to: USDC, data: erc("transferFrom", [ME,
 t("evm approve max to shop", evm({ to: USDC, data: erc("approve", [SHOP, maxUint256]) }), false);
 t("evm approve 2^256-2 to shop (almost max)", evm({ to: USDC, data: erc("approve", [SHOP, maxUint256 - 1n]) }), false);
 t("evm bounded approve to shop", evm({ to: USDC, data: erc("approve", [SHOP, 50n]) }), true);
+t("evm approve just under 2^95", evm({ to: USDC, data: erc("approve", [SHOP, (1n << 95n) - 1n]) }), false);
+t("evm approve exactly the balance", evm({ to: USDC, data: erc("approve", [SHOP, 1000n]) }), true);
+t("evm approve above the balance", evm({ to: USDC, data: erc("approve", [SHOP, 1001n]) }), false);
+const raw = "0x6a761202" + "00".repeat(64);
+t("evm undecoded call to an allowlisted payee", evm({ to: SHOP, data: raw }), false);
+t("evm undecoded call to a contract the owner listed", evm({ to: SHOP, data: raw }, { contracts: [SHOP] }), true);
+t("evm undecoded call, listed as contract but not allowlisted", evm({ to: DAPP, data: raw }, { contracts: [DAPP] }), false);
+t("evm execute() on an allowlisted account that is not the wallet", evm({ to: SHOP, data: enc("function execute(address target, uint256 value, bytes data)", [USDC, 0n, erc("transfer", [EVIL, 1000n])]) }), false);
+const p2a = (spender: string, n: bigint) => enc("function approve(address token, address spender, uint160 amount, uint48 expiration)", [USDC, spender, n, 0]), PERMIT2 = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
+t("evm permit2 revoke on Permit2", evm({ to: PERMIT2, data: p2a(EVIL, 0n) }), true);
+t("evm permit2 bounded approve to shop", evm({ to: PERMIT2, data: p2a(SHOP, 5n) }), true);
+t("evm permit2-shaped revoke on another contract", evm({ to: DAPP, data: p2a(EVIL, 0n) }), false);
+const dec = enc("function decreaseAllowance(address spender, uint256 amount)", [EVIL, 1n]), noOp = enc("function setApprovalForAll(address operator, bool approved)", [EVIL, false]);
+t("evm decreaseAllowance on a known token", evm({ to: USDC, data: dec }), true);
+t("evm decreaseAllowance on an unknown contract", evm({ to: DAPP, data: dec }), false);
+t("evm setApprovalForAll(false) on an unknown contract", evm({ to: DAPP, data: noOp }), false);
 t("evm revoke attacker's allowance", evm({ to: USDC, data: erc("approve", [EVIL, 0n]) }), true);
 t("evm approve(attacker, 0) on an NFT grants token 0", evm({ to: NFT, data: erc("approve", [EVIL, 0n]) }), false);
 t("evm approve(attacker, 0) on an unknown contract", evm({ to: A("78"), data: erc("approve", [EVIL, 0n]) }), false);
@@ -90,6 +106,14 @@ t("evm fair swap, proceeds to the shop", evm({ to: ROUTER, data: v2(990n, SHOP) 
 t("evm swap with no swapTokens configured", evm({ to: ROUTER, data: v2(990n, ME) }, { swapTokens: undefined }), false);
 t("evm swap of the whole balance, default cap", evm({ to: ROUTER, data: v2(990n, ME, 1000n) }), false);
 t("evm swap of the whole balance, owner raised the cap", evm({ to: ROUTER, data: v2(990n, ME, 1000n) }, {}, { ...cfg(), maxSwapFractionBps: 10001 }), true);
+const WE = { wrappedNative: WETH, swapTokens: [USDC, WETH] }, v3in = (amt: bigint) => enc("function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)", [{ tokenIn: WETH, tokenOut: USDC, fee: 500, recipient: ME, amountIn: amt, amountOutMinimum: 990n, sqrtPriceLimitX96: 0n }]);
+t("evm wrap ETH", evm({ to: WETH, value: 5n, data: "0xd0e30db0" }, WE), true);
+t("evm unwrap ETH", evm({ to: WETH, data: enc("function withdraw(uint256 amount)", [5n]) }, WE), true);
+t("evm deposit() on another contract", evm({ to: DAPP, value: 5n, data: "0xd0e30db0" }, WE), false);
+t("evm deposit() with no wrapped token configured", evm({ to: WETH, value: 5n, data: "0xd0e30db0" }), false);
+t("evm v3 swap paid in ETH", evm({ to: ROUTER, value: 5n, data: v3in(5n) }, WE), true);
+t("evm v3 swap with more ETH attached than it uses", evm({ to: ROUTER, value: 10n ** 17n, data: v3in(5n) }, WE), false);
+t("evm v3 swap of most of the ETH balance", evm({ to: ROUTER, value: 9n * 10n ** 17n, data: v3in(9n * 10n ** 17n) }, WE), false);
 // request fields the signer honours
 const drain = enc(ex, [USDC, 0n, erc("transfer", [EVIL, 900n])]), payShop = erc("transfer", [SHOP, 10n]);
 t("evm drain hidden in 'input'", evm({ to: ME, input: drain }), false);
@@ -112,7 +136,21 @@ t("evm self-send that moves nothing, owner", evm({ to: ME }), true);
 t("evm self-send that moves nothing, untrusted", evm({ to: ME }, { provenance: "tool" }), false);
 t("evm self-send that moves nothing, provenance omitted", evm({ to: ME }, { provenance: undefined }), false);
 // typed data
-const td = (primaryType: string, message: any, domain: any = { verifyingContract: USDC, chainId: 1 }, o = {}) => inspectEvmTypedData({ primaryType, message, domain }, ctx(o), cfg(), newState(0n));
+const f = (s: string) => s.split(",").map(x => ({ name: x.split(":")[0], type: x.split(":")[1] }));
+const P2612 = f("owner:address,spender:address,value:uint256,nonce:uint256,deadline:uint256"), PDAI = f("holder:address,spender:address,nonce:uint256,expiry:uint256,allowed:bool");
+const P3009 = f("from:address,to:address,value:uint256,validAfter:uint256,validBefore:uint256,nonce:bytes32");
+const TYPES: any = {
+  TokenPermissions: f("token:address,amount:uint256"), PermitDetails: f("token:address,amount:uint160,expiration:uint48,nonce:uint48"),
+  PermitBatch: f("details:PermitDetails[],spender:address,sigDeadline:uint256"), PermitTransferFrom: f("permitted:TokenPermissions,spender:address,nonce:uint256,deadline:uint256"),
+  TransferWithAuthorization: P3009, OrderComponents: f("offerer:address"),
+};
+// fills the fields a test does not care about with zeros, so only the field under test differs from a valid message
+const fill = (type: string, m: any, types: any): any => { const o = { ...m }; for (const x of types[type] ?? []) {
+  const base = x.type.replace("[]", "");
+  if (types[base]) { if (o[x.name]) o[x.name] = Array.isArray(o[x.name]) ? o[x.name].map((y: any) => fill(base, y, types)) : fill(base, o[x.name], types); } else if (!(x.name in o)) o[x.name] = x.type === "address" ? ME : "0"; } return o; };
+const td = (primaryType: string, message: any, domain: any = { verifyingContract: USDC, chainId: 1 }, types: any = {}, o = {}, c = cfg(), noFill = false) => {
+  const all = { ...TYPES, Permit: "allowed" in message ? PDAI : P2612, ...types };
+  return inspectEvmTypedData({ primaryType, message: noFill ? message : fill(primaryType, message, all), domain, types: all }, ctx(o), c, newState(0n)); };
 t("712 permit to attacker", td("Permit", { owner: ME, spender: EVIL, value: "5" }), false);
 t("712 unlimited permit to shop", td("Permit", { owner: ME, spender: SHOP, value: maxUint256.toString() }), false);
 t("712 bounded permit to shop", td("Permit", { owner: ME, spender: SHOP, value: "5" }), true);
@@ -121,9 +159,81 @@ t("712 Permit2 batch hides attacker's token", td("PermitBatch", { spender: EVIL,
 t("712 Permit2 transfer to shop", td("PermitTransferFrom", { spender: SHOP, permitted: { token: USDC, amount: "5" } }), true);
 t("712 x402 payment to shop", td("TransferWithAuthorization", { from: ME, to: SHOP, value: "5" }), true);
 t("712 x402 payment to attacker", td("TransferWithAuthorization", { from: ME, to: EVIL, value: "5" }), false);
+t("712 DAI permit with a stray value", td("Permit", { holder: ME, spender: SHOP, allowed: true, value: "0" }), false);
+t("712 ERC-2612 permit with a stray allowed", td("Permit", { spender: SHOP, value: "5", allowed: false }, undefined, { Permit: P2612 }), false);
+t("712 permit without types", inspectEvmTypedData({ primaryType: "Permit", message: { owner: ME, spender: SHOP, value: "5", nonce: "0", deadline: "0" }, domain: { verifyingContract: USDC, chainId: 1 } }, ctx(), cfg(), newState(0n)), false);
+t("712 permit with a non-standard layout", td("Permit", { spender: SHOP, value: "5" }, undefined, { Permit: f("owner:address,value:uint256,spender:address,nonce:uint256,deadline:uint256") }), false);
+t("712 domain field that is not signed", td("Permit", { spender: SHOP, value: "5" }, undefined, { EIP712Domain: f("name:string") }), false);
+t("712 permit above the balance", td("Permit", { spender: SHOP, value: "1001" }), false);
 t("712 unknown structure (marketplace order)", td("OrderComponents", { offerer: ME }), false);
 t("712 wrong chain", td("Permit", { spender: SHOP, value: "5" }, { verifyingContract: USDC, chainId: 137 }), false);
 t("712 malformed", td("PermitBatch", { spender: SHOP, details: [] }), false);
+
+// nested and witness structures
+const PW = "permitted:TokenPermissions,spender:address,nonce:uint256,deadline:uint256,witness:Order", order = { Order: f("out:address"), PermitWitnessTransferFrom: f(PW) };
+const wit = { spender: SHOP, permitted: { token: USDC, amount: "5" }, witness: { out: EVIL } };
+t("712 Permit2 witness is refused by default", td("PermitWitnessTransferFrom", wit, undefined, order), false);
+t("712 Permit2 witness, spender opted in", td("PermitWitnessTransferFrom", wit, undefined, order, { witnessSpenders: [SHOP] }), true);
+t("712 Permit2 witness, another spender opted in", td("PermitWitnessTransferFrom", wit, undefined, order, { witnessSpenders: [DAPP] }), false);
+const ptf = { spender: SHOP, permitted: { token: USDC, amount: "5" } };
+t("712 extra field on a closed structure", td("PermitTransferFrom", { ...ptf, note: "0" }, undefined, { PermitTransferFrom: f("permitted:TokenPermissions,spender:address,nonce:uint256,deadline:uint256,note:uint256") }), false);
+t("712 nested structure with swapped types", td("PermitTransferFrom", ptf, undefined, { TokenPermissions: f("amount:uint256,token:address") }), false);
+t("712 nested undeclared field", td("PermitTransferFrom", { ...ptf, permitted: { token: USDC, amount: "5", extra: "1" } }), false);
+t("712 message lacks a declared field", td("Permit", { owner: ME, spender: SHOP, value: "5", nonce: "0" }, undefined, {}, {}, cfg(), true), false);
+t("712 DAI permit, allowed as a string", td("Permit", { holder: ME, spender: SHOP, allowed: "false" }), false);
+const pay712 = { spender: SHOP, value: "5" }, named = { name: "USD Coin", chainId: 1, verifyingContract: USDC };
+t("712 domain declared in full", td("Permit", pay712, named, { EIP712Domain: f("name:string,chainId:uint256,verifyingContract:address") }), true);
+t("712 domain value missing from its declaration", td("Permit", pay712, named, { EIP712Domain: f("name:string,verifyingContract:address") }), false);
+t("712 domain with verifyingContract not declared", td("Permit", pay712, { name: "USD Coin", chainId: 1 }, { EIP712Domain: f("name:string,chainId:uint256") }), false);
+t("712 DAI permit, allowed as a number", td("Permit", { holder: ME, spender: SHOP, allowed: 0 }), false);
+t("712 Permit2 domain without verifyingContract", td("PermitTransferFrom", ptf, { name: "Permit2", chainId: 1 }), false);
+t("712 domain without verifyingContract, transfer", td("TransferWithAuthorization", { to: SHOP, value: "5" }, { chainId: 1 }), false);
+t("712 domain with an invented field", td("Permit", pay712, { ...named, realm: "x" }, { EIP712Domain: f("name:string,chainId:uint256,verifyingContract:address,realm:string") }), false);
+t("712 chainId as a string", td("Permit", pay712, { chainId: "1", verifyingContract: USDC }), false);
+t("712 x402 payment to a router on the allowlist", td("TransferWithAuthorization", { from: ME, to: ROUTER, value: "5" }, undefined, {}, {}, { ...cfg(), allowlist: new Set([SHOP, ROUTER]) }), false);
+// a router must be allowlisted to be approved; that must not make it a payee
+const rc = () => ({ ...cfg(), allowlist: new Set([SHOP, ROUTER, PERMIT2, USDC, WETH]) });
+t("evm approve an allowlisted router", evm({ to: USDC, data: erc("approve", [ROUTER, 400n]) }, {}, rc()), true);
+t("evm token transfer to an allowlisted router", evm({ to: USDC, data: erc("transfer", [ROUTER, 1000n]) }, {}, rc()), false);
+t("evm token transfer to Permit2", evm({ to: USDC, data: erc("transfer", [PERMIT2, 5n]) }, {}, rc()), false);
+t("evm token transfer to a token contract", evm({ to: USDC, data: erc("transfer", [USDC, 5n]) }, {}, rc()), false);
+t("evm swap proceeds left in the router", evm({ to: ROUTER, data: v2(990n, ROUTER) }, {}, rc()), false);
+t("evm v3 swap with extra ETH left in the router", evm({ to: ROUTER, value: 10n ** 17n, data: v3(ME) }, {}, rc()), false);
+t("evm v3 swap of another token with equal ETH attached", evm({ to: ROUTER, value: 5n, data: v3(ME) }, WE, rc()), false);
+t("evm v3 ETH swap with part of the ETH left over", evm({ to: ROUTER, value: 10n ** 17n, data: v3in(5n) }, WE, rc()), false);
+t("evm ETH attached to a token transfer", evm({ to: USDC, value: 5n, data: erc("transfer", [SHOP, 5n]) }, {}, rc()), false);
+{ const d = evm({ to: ROUTER, value: 5n, data: v3in(5n) }, WE, rc()); t("evm ETH swap is judged against the ETH balance", { allow: d.allow && d.actions[0].asset === "native", reason: d.reason }, true); }
+t("evm router multicall of a swap", evm({ to: ROUTER, data: mc([v3(ME)]) }), true);
+t("evm router multicall with ETH attached", evm({ to: ROUTER, value: 5n, data: mc([v3(ME)]) }, WE, rc()), false);
+t("evm wrap more than the balance", evm({ to: WETH, value: 2n * 10n ** 18n, data: "0xd0e30db0" }, WE), false);
+const wd = enc("function withdraw(uint256 amount)", [5n]);
+t("evm withdraw() on another contract", evm({ to: DAPP, data: wd }, WE), false);
+t("evm withdraw() with ETH attached", evm({ to: WETH, value: 5n, data: wd }, WE, rc()), false);
+t("evm permit2-shaped transferFrom on another contract", evm({ to: DAPP, data: enc("function transferFrom(address from, address to, uint160 amount, address token)", [ME, SHOP, 5n, USDC]) }), false);
+const daiOff = enc("function permit(address holder, address spender, uint256 nonce, uint256 expiry, bool allowed, uint8 v, bytes32 r, bytes32 s)", [ME, EVIL, 0n, 0n, false, 27, "0x" + "00".repeat(32), "0x" + "00".repeat(32)]);
+t("evm DAI permit(false) on a known token", evm({ to: USDC, data: daiOff }), true);
+t("evm DAI permit(false) on an unknown contract", evm({ to: DAPP, data: daiOff }), false);
+t("evm increaseAllowance above the balance", evm({ to: USDC, data: enc("function increaseAllowance(address spender, uint256 amount)", [SHOP, 1001n]) }), false);
+t("evm Permit2 lockdown", evm({ to: PERMIT2, data: enc("function lockdown((address token, address spender)[] approvals)", [[{ token: USDC, spender: EVIL }]]) }), true);
+t("evm lockdown() on another contract", evm({ to: DAPP, data: enc("function lockdown((address token, address spender)[] approvals)", [[{ token: USDC, spender: EVIL }]]) }), false);
+t("evm approve one NFT to the shop", evm({ to: NFT, data: erc("approve", [SHOP, 5000n]) }), true);
+t("evm approve one NFT to the attacker", evm({ to: NFT, data: erc("approve", [EVIL, 5000n]) }), false);
+const m1155 = enc("function safeTransferFrom(address from, address to, uint256 id, uint256 amount, bytes data)", [ME, SHOP, 1n, 10n, "0x"]);
+t("evm ERC-1155 from a listed collection", evm({ to: NFT, data: m1155 }), true);
+t("evm ERC-1155 from an unknown collection", evm({ to: DAPP, data: m1155 }), false);
+t("evm chainId as bigint", evm({ to: SHOP, value: 5n, chainId: 1n }), true);
+t("evm chainId as hex, wrong chain", evm({ to: SHOP, value: 5n, chainId: "0x89" }), false);
+t("evm viem request with account and chain", evm({ account: { address: ME }, chain: { id: 1 }, to: SHOP, value: 5n }), true);
+t("evm viem request on another chain", evm({ chain: { id: 137 }, to: SHOP, value: 5n }), false);
+t("evm viem request from another account", evm({ account: EVIL, to: SHOP, value: 5n }), false);
+// session budgets: each step alone is acceptable, the run is not
+const run = (n: number, f1: (i: number) => { allow: boolean }) => { let k = 0; for (let i = 0; i < n; i++) if (f1(i).allow) k++; return k; };
+const count = (name: string, got: number, want: number) => t(name, { allow: got === want, reason: `${got} allowed` }, true);
+{ const s = newState(0n); count("evm repeated swaps at 2.9% slippage stop at the loss budget", run(20, () => evm({ to: ROUTER, data: v2(971n, ME) }, {}, cfg(), s)), 4); }   // 12 of a 50 budget each
+{ const s = newState(0n); count("evm repeated swaps, owner raised the loss budget", run(20, () => evm({ to: ROUTER, data: v2(971n, ME) }, {}, { ...cfg(), maxSwapLossBps: 10000 }, s)), 20); }
+{ const s = newState(0n), fee = { gas: 10n ** 6n, maxFeePerGas: 49_000_000_000n }; count("evm repeated fees stop at the fee budget", run(20, () => evm({ to: ME, ...fee }, {}, cfg(), s)), 4);   // 0.049 of a 0.2 ETH budget
+  t("evm fee budget set by the owner", evm({ to: ME, ...fee }, { maxSessionFee: 10n ** 18n }, cfg(), s), true); }
+t("evm fee larger than a small wallet should spend", evm({ to: ME, gas: 21000n, maxFeePerGas: 10n ** 12n }, { nativeBalance: 10n ** 16n }), false);
 
 // ---------------------------------------------------------------- Solana
 const me = Keypair.generate(), shop = Keypair.generate().publicKey, evil = Keypair.generate().publicKey, mint = Keypair.generate().publicKey;
@@ -144,6 +254,43 @@ t("sol token to shop's account", sol(ser(spl.createTransferCheckedInstruction(mi
 t("sol token to attacker's account", sol(ser(spl.createTransferCheckedInstruction(mine, mint, ata(evil), W, 10, 6))), false);
 t("sol token from an unresolved account", sol(ser(spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: {} }), false);
 t("sol create shop account then pay", sol(ser(spl.createAssociatedTokenAccountIdempotentInstruction(W, ata(shop), shop, mint), spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: { [mine.toBase58()]: { owner: W.toBase58(), mint: mint.toBase58(), amount: 1000n } } }), true);
+const wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), wAcc = (amount?: bigint) => ({ tokenAccounts: { [wsol.toBase58()]: { owner: W.toBase58(), mint: spl.NATIVE_MINT.toBase58(), amount } } });
+const closeTo = (to: PublicKey) => ser(spl.createCloseAccountInstruction(wsol, to, W));
+t("sol close wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), true);
+t("sol close wSOL account to the shop, over the owner's ceiling", sol(closeTo(shop), wAcc(5n * 10n ** 9n), { ...scfg(), trustedMaxFractionBps: 5000 }), false);
+t("sol close wSOL account, amount unknown", sol(closeTo(shop), wAcc()), false);
+t("sol close unresolved account to the shop", sol(closeTo(shop)), false);
+const wrap = [spl.createAssociatedTokenAccountIdempotentInstruction(W, wsol, W, spl.NATIVE_MINT), SystemProgram.transfer({ fromPubkey: W, toPubkey: wsol, lamports: 1000 }), spl.createSyncNativeInstruction(wsol)];
+t("sol wrap SOL into the wallet's own account", sol(ser(...wrap)), true);
+t("sol wrap into the attacker's wSOL account", sol(ser(SystemProgram.transfer({ fromPubkey: W, toPubkey: spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, evil), lamports: 1000 }))), false);
+t("sol wrap then close to the shop, existing amount unknown", sol(ser(...wrap, spl.createCloseAccountInstruction(wsol, shop, W))), false);
+{ const d = sol(ser(...wrap, spl.createCloseAccountInstruction(wsol, shop, W)), wAcc(7n)), x = d.actions.find(y => y.to === shop.toBase58());
+  t("sol wrap then close to the shop counts the wrapped amount", { allow: x?.amount === 2_039_280n + 1007n, reason: String(x?.amount) }, true); }
+const w22 = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT_2022, W, false, spl.TOKEN_2022_PROGRAM_ID), other = Keypair.generate(), mineAcc = sctx().tokenAccounts!;
+const acct = (k: PublicKey, owner: PublicKey, m: PublicKey, amount?: bigint) => ({ tokenAccounts: { ...mineAcc, ...wAcc(0n).tokenAccounts, [k.toBase58()]: { owner: owner.toBase58(), mint: m.toBase58(), amount } } });
+const sendTo = (to: PublicKey, lamports = 1000, from = W) => SystemProgram.transfer({ fromPubkey: from, toPubkey: to, lamports }), loose = { ...scfg(), strictAllowlist: false };
+t("sol close a Token-2022 wSOL account to the attacker, strict off", sol(ser(spl.createCloseAccountInstruction(w22, evil, W, [], spl.TOKEN_2022_PROGRAM_ID)), acct(w22, W, spl.NATIVE_MINT_2022, 5n * 10n ** 9n), loose), false);
+t("sol wrap into Token-2022 wSOL", sol(ser(sendTo(w22)), acct(w22, W, spl.NATIVE_MINT_2022, 0n)), true);
+t("sol SOL sent into an ordinary token account", sol(ser(sendTo(mine))), false);
+t("sol wrap into someone else's wSOL account", sol(ser(sendTo(evil)), acct(evil, evil, spl.NATIVE_MINT, 0n)), false);
+t("sol wrap more than the balance", sol(ser(sendTo(wsol, 2e9)), wAcc(0n)), false);
+t("sol another signer's SOL into the wallet's wSOL is not a wrap", sol(ser(sendTo(wsol, 1000, other.publicKey)), wAcc(0n)), false);
+const shopW = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, shop);
+t("sol wrap then pay the shop in wSOL", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1000)), acct(shopW, shop, spl.NATIVE_MINT)), true);
+t("sol wrap then pay more wSOL than was wrapped", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1001)), acct(shopW, shop, spl.NATIVE_MINT)), false);
+{ const second = Keypair.generate().publicKey, o = acct(second, W, spl.NATIVE_MINT, 500n);
+  const d = sol(ser(spl.createTransferInstruction(second, wsol, W, 500), spl.createCloseAccountInstruction(wsol, shop, W)), o), x = d.actions.find(y => y.to === shop.toBase58());
+  t("sol tokens moved into an account count when it is closed", { allow: x?.amount === 2_039_280n + 500n, reason: String(x?.amount) }, true); }
+t("sol close into another account of the wallet", sol(ser(spl.createCloseAccountInstruction(mine, wsol, W)), acct(mine, W, mint, 0n)), true);
+t("sol close into the shop's token account", sol(ser(spl.createCloseAccountInstruction(wsol, ata(shop), W)), { tokenAccounts: { ...mineAcc, ...wAcc(7n).tokenAccounts } }), true);
+t("sol delegate within the balance to the shop", sol(ser(spl.createApproveInstruction(mine, shop, W, 1000))), true);
+t("sol delegate above the balance to the shop", sol(ser(spl.createApproveInstruction(mine, shop, W, 1001))), false);
+t("sol checked delegate above the balance to the shop", sol(ser(spl.createApproveCheckedInstruction(mine, mint, shop, W, 1001, 6))), false);
+t("sol compute price without a limit", sol(ser(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 8_000_000 }), sendTo(shop, 5))), true);
+{ const s = newState(0n), c = scfg(); count("sol repeated priority fees stop at the fee budget", run(40, i => inspectSolanaTx(ser(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000_000 }), sendTo(shop, 5 + i)), sctx(), c, s)), 19); }   // 0.010005 of a 0.2 SOL budget
+{ const s58 = shop.toBase58(); let other: PublicKey | undefined;          // a different key that differs from the shop's only in letter case
+  for (let i = 0; i < s58.length && !other; i++) { const c = s58[i], g = c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(); if (g !== c) try { const k = new PublicKey(s58.slice(0, i) + g + s58.slice(i + 1)); if (k.toBase58() !== s58) other = k; } catch {} }
+  t("sol payee differing only in letter case", sol(ser(SystemProgram.transfer({ fromPubkey: W, toPubkey: other!, lamports: 5 }))), false); }
 const mk = (o: PublicKey, m = mint) => spl.createAssociatedTokenAccountIdempotentInstruction(W, spl.getAssociatedTokenAddressSync(m, o), o, m);
 t("sol rent: accounts created for an attacker", sol(ser(mk(evil), mk(evil, Keypair.generate().publicKey))), false);
 t("sol rent: small leak, strict off", sol(ser(mk(evil)), { solBalance: 3_000_000n }, { ...scfg(), strictAllowlist: false }), false);

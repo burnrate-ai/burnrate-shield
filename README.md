@@ -44,16 +44,22 @@ inspectEvmTypedData(typedData, ctx, cfg, state);          // permits, Permit2, x
 inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccounts, lookupTables }, cfg, state);
 ```
 
-- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 swaps (any path) and V3 single-hop swaps, `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
-- **Swaps:** the router must be in `routers`, the output token in `swapTokens`, the minimum output within `maxSlippageBps` of your quote, and the input under half the balance unless you set `maxSwapFractionBps` (10001 turns the cap off). Proceeds sent to another address also count as a payment to it.
-- **Request fields:** `input` is read as `data`; unknown fields are refused. Give no fee fields, or both a gas limit and a maximum price; a partial fee is refused.
-- **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap. Creating a token account for someone else counts as paying them its rent, unless `tokenAccounts` shows it already exists.
-- **Fail-closed:** bytes that do not decode, unknown token balances, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. A batch passes only if every action in it passes.
+- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 exact-input swaps (the three standard functions, any path) and V3 single-hop swaps, WETH wrapping (set `wrappedNative`; also needed to pay a V3 swap in ETH), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
+- **Swaps:** the router must be in `routers`, the output token in `swapTokens`, the minimum output within `maxSlippageBps` of your quote, and the input under half the balance unless you set `maxSwapFractionBps` (10001 turns the cap off). Proceeds sent to another address also count as a payment to it. Losses accumulate: the worst case each swap accepts (amount x slippage) is summed per input asset, and swaps stop at 5% of that asset per session (`maxSwapLossBps`).
+- **Routers are not payees:** approving a router requires it on the `allowlist`, but transfers, swap proceeds or leftover ETH sent to a router, Permit2 or a declared token contract are refused anyway.
+- **Request fields:** `input` is read as `data`; unknown fields are refused. Give no fee fields, or both a gas limit and a maximum price; a partial fee is refused. Declared fees are limited per transaction (`maxFee`, default 0.05 native) and per session (`maxSessionFee`, default 20% of the native balance). Fees your wallet fills in later are not seen here: cap them in the wallet.
+- **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap per transaction and a fee budget per session. Delegating more than the account holds is refused. Creating a token account for someone else counts as paying them its rent, unless `tokenAccounts` shows it already exists.
+- **Fail-closed:** bytes that do not decode, unknown ERC-20 balances, undeclared NFT collections, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. This applies to the EVM and Solana decoders; the NEAR, Starknet and Aptos adapters follow `inspect()`, where an omitted label counts as the owner. A batch passes only if every action in it passes.
 - **Checked on real data:** `npx tsx decoder-mainnet.ts` decodes recent mainnet blocks and compares the result with the Solana node's own parse and with ERC-20 `Transfer` events. On 2026-12-15: 854 Solana transactions and 250 ERC-20 transfers, no unexplained differences (3 more came from tokens whose `transfer()` is inverted; a token missing from `tokenBalances` is refused anyway).
 
-**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid in or out in ETH, and WETH / wSOL wrapping are not supported and are refused. Nearly 9 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
+**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH and router multicalls with ETH attached are not supported and are refused. Nearly 9 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
 
-**Known open gaps in the decoders:** calldata sent to an allowlisted address is not inspected further; a revoke-shaped call to an unknown contract passes as a revoke; typed-data `types` are not checked, so a DAI permit with a stray `value` is misread; an approval just under 2^95 to an allowlisted spender is not "unlimited"; addresses are compared ignoring letter case, which base58 does not; closing a wSOL account to an allowlisted payee has no amount limit.
+- **Calling is separate from paying:** a call the decoder cannot read is refused even when its target is an allowlisted payee, unless you also list the target in `contracts`.
+- **Approvals:** an approval or permit above the wallet's current balance is treated as unlimited. Revokes are recognised only on tokens you declared (`tokenBalances`, `nfts`; `erc20s` in the Starknet adapter).
+- **Session limits need `state`:** duplicates, velocity, swap losses and fees are tracked only if you pass the same `state` to every call.
+- **No amount limit for allowlisted payees** unless you set `trustedMaxFractionBps`; this includes closing a wSOL account to one.
+- **Typed data:** pass `types` too. A known permit must be declared in its standard form, with no undeclared field in the message or domain. A Permit2 witness (the terms of an order) is not decoded, so those signatures are refused unless the spender is in `witnessSpenders`.
+- **Addresses:** hex ignores case and zero padding; base58 (Solana) is compared exactly.
 
 ## NEAR adapter
 
@@ -77,7 +83,7 @@ The multicall is **atomic**: it passes only if every call passes, and a blocked 
 
 ```ts
 import { inspectStarknet } from "./starknet-adapter.js";
-const d = inspectStarknet({ account, calls, balances: { [usdc]: "1000" } }, cfg, state);
+const d = inspectStarknet({ account, calls, balances: { [usdc]: "1000" }, erc20s: [usdc], provenance: "user" }, cfg, state);
 ```
 
 ## Aptos adapter
@@ -161,4 +167,4 @@ npm test               # everything with assertions; non-zero exit on failure
 
 An internal audit on 2026-12-15 found 22 bypasses in the core, the adapters and Price Guard; all 22 are fixed and covered by `audit-test.ts`. This is not an external audit.
 
-A second internal review (2026-12-16) covered the new decoders. Its four main findings (the ignored `input` field, swaps into worthless tokens, fee-cap gaps, rent leaks through token-account creation) are fixed and covered by `decoder-test.ts`; the rest are listed under "Known open gaps".
+Two more internal reviews (2026-12-16) covered the decoders: eleven findings, then nine more (routers usable as payees, unread Permit2 witnesses, no session limit on swap losses and fees, and smaller ones). All are fixed and covered by `decoder-test.ts` and `audit-test.ts`.
