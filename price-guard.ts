@@ -31,6 +31,8 @@ export interface TokenSafety {
   gtScore: number | null;
   symbol?: string;
   decimals?: number;
+  authoritiesReported?: boolean;   // AUDIT-G1: false when the source did not report mint/freeze authority at all.
+                                   // Absent is NOT "renounced"; the gate treats it as missing data (fail-closed).
 }
 
 export interface MarketData {
@@ -167,6 +169,10 @@ async function runPriceGuard(intent: SwapIntent, cfg: PriceGuardConfig, md: Mark
     const tag = `[${md.source} onchain token info ${s.symbol ?? short(intent.outputMint)}]`;
     ev.push(`mint_authority=${s.mintAuthority ?? "none"} freeze_authority=${s.freezeAuthority ?? "none"} is_honeypot=${s.isHoneypot} top10=${s.top10HolderPct ?? "?"}% gt_score=${s.gtScore ?? "?"}  ${tag}`);
     const blockMint = cfg.blockMintAuthority ?? true, blockFreeze = cfg.blockFreezeAuthority ?? true;
+    if (s.authoritiesReported === false && (blockMint || blockFreeze)) {
+      safety.facts.push({ label: "Mint / freeze authority", value: "not reported", source: SRC_INFO, ok: false });
+      return missing(`mint/freeze authority of ${short(intent.outputMint)}`);
+    }
     safety.facts.push(
       { label: "Mint authority", value: s.mintAuthority ? `live: ${short(s.mintAuthority)}` : "renounced", source: SRC_INFO, ok: !(blockMint && s.mintAuthority) },
       { label: "Freeze authority", value: s.freezeAuthority ? `live: ${short(s.freezeAuthority)}` : "renounced", source: SRC_INFO, ok: !(blockFreeze && s.freezeAuthority) },
@@ -289,6 +295,7 @@ export function coingecko(opts: CoinGeckoOpts = {}): MarketData {
         gtScore: num(a.gt_score),
         symbol: a.symbol,
         decimals: a.decimals,
+        authoritiesReported: a.mint_authority !== undefined && a.freeze_authority !== undefined,
       };
     },
   };

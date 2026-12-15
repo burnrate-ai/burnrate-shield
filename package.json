@@ -1,9 +1,19 @@
 {
+  "name": "burnrate-shield",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "tsx chains-test.ts && tsx price-guard-test.ts && tsx audit-test.ts && tsx decoder-test.ts && tsx port-test.ts && tsx near-test.ts"
+  },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.68.0",
     "@coinbase/agentkit": "^0.10.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "viem": "^2.21.55",
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
   }
 }

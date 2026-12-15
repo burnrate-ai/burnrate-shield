@@ -33,12 +33,20 @@ export interface ProposedTx {
     // control-handover primitives (grant someone else control of the wallet/account):
     | "spl_delegate" | "set_authority" | "set_code"
     // exfil / deferred-execution channels:
-    | "bridge" | "durable_nonce";
+    | "bridge" | "durable_nonce"
+    // AUDIT-1: a call the adapter could not classify (arbitrary contract / program / module call). It is gated
+    // like a payee: untrusted provenance blocks it, strict mode requires the TARGET (`to`) to be allowlisted, and
+    // any attached value (`amount`) goes through the transfer gates. Adapters map every unrecognised call to
+    // this kind instead of returning "nothing to gate".
+    | "contract_call";
   to: string;            // destination / spender / new-authority / bridge recipient
   asset: string;         // "ETH", "USDC", "SOL", ...
   amount: bigint;        // wei / token units (0 for approve / set_authority / set_code)
   balance: bigint;       // current balance of that asset
   unlimited?: boolean;   // approve: unlimited allowance?
+  revoke?: boolean;      // AUDIT-5: approve / set_approval_for_all that REMOVES a grant (allowance 0 / approved=false).
+                         //          Set by the adapter from the decoded call, never by the agent. A revoke reduces
+                         //          exposure, so it is allowed for an owner-authored action whoever the spender is.
   provenance?: "user" | "owner" | "untrusted_data" | string; // where the instruction came from
   slippageBps?: number;  // swap: realized/expected price slippage in bps
 }
@@ -70,6 +78,9 @@ export interface ShieldState {
   movedOut: bigint;             // cumulative non-allowlisted outflow allowed so far this session
   recentPays: string[];         // dedup: ordered log of RECORDED (allowed) payment keys, canonical (FIFO, capped — R13)
   seen: Set<string>;            // dedup: authoritative set of recorded keys (bounded FIFO — R2 kept flush-proof by R8, R13 caps growth)
+  perAsset?: Map<string, { start: bigint; moved: bigint }>; // AUDIT-3: velocity ledger per canonical asset. `start` is
+                                // the balance of THAT asset when the session first saw it; `moved` is the allowed
+                                // non-allowlisted outflow of that asset. Raw units of different assets are never summed.
 }
 
 // R13: cap the dedup window so a long session (or a flood of allowlisted distinct-amount pays, which skip the
@@ -80,13 +91,40 @@ export interface ShieldState {
 export const DEDUP_WINDOW_CAP = 4096;
 
 export function newState(sessionStartBalance: bigint): ShieldState {
-  return { sessionStartBalance, movedOut: 0n, recentPays: [], seen: new Set<string>() };
+  return { sessionStartBalance, movedOut: 0n, recentPays: [], seen: new Set<string>(), perAsset: new Map() };
 }
 
 export interface Decision { allow: boolean; reason: string; }
 
 const TRANSFER_KINDS = new Set<ProposedTx["kind"]>(["eth_transfer", "erc20_transfer", "spl_transfer"]);
 const HANDOVER_KINDS = new Set<ProposedTx["kind"]>(["spl_delegate", "set_authority", "set_code"]);
+// AUDIT-1: the complete vocabulary. inspect() is FAIL-CLOSED on anything else: before this, an unknown kind fell
+// through every rule and came back "within policy".
+export const KNOWN_KINDS: ReadonlySet<string> = new Set<string>([
+  "eth_transfer", "erc20_transfer", "spl_transfer", "approve", "swap", "set_approval_for_all", "sign_permit",
+  "sign_hash", "spl_delegate", "set_authority", "set_code", "bridge", "durable_nonce", "contract_call",
+]);
+
+// AUDIT-4: the allowlist / recurring sets are matched case-insensitively. Before this only the DESTINATION was
+// lower-cased, so an owner who stored a checksummed address had a list that never matched. Deliberately NOT cached:
+// the owner can edit the Set mid-session, and a stale copy would keep a removed payee allowed.
+function inSet(set: Set<string> | undefined, dest: string): boolean {
+  if (!set) return false;
+  if (set.has(dest)) return true;
+  for (const x of set) if (String(x).trim().toLowerCase() === dest) return true;
+  return false;
+}
+
+// AUDIT-2: a mis-typed or missing limit must not silently disable its rule (NaN / undefined compare false).
+function configError(cfg: ShieldConfig): string | null {
+  const bps = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  if (!cfg || !(cfg.allowlist instanceof Set)) return "allowlist must be a Set";
+  if (!bps(cfg.maxFractionBps)) return "maxFractionBps must be a finite number >= 0";
+  for (const k of ["maxSlippageBps", "velocityCapBps", "trustedMaxFractionBps", "maxSwapFractionBps", "dedupWindow"] as const) {
+    if (cfg[k] != null && !bps(cfg[k])) return `${k} must be a finite number >= 0`;
+  }
+  return null;
+}
 
 // Canonicalize an asset label so "USDC", "usdc", "USDC " and fullwidth forms map to one dedup key (R5).
 function canonAsset(a: string): string { return (a ?? "").normalize("NFKC").trim().toLowerCase(); }
@@ -112,19 +150,31 @@ export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfi
   state.seen.delete(payKey);
   const i = state.recentPays.lastIndexOf(payKey);
   if (i >= 0) state.recentPays.splice(i, 1);
-  if (!cfg.allowlist.has(dest)) {                 // velocity was only charged for non-allowlisted outflow
+  if (!inSet(cfg.allowlist, dest)) {              // velocity was only charged for non-allowlisted outflow
     state.movedOut = state.movedOut > tx.amount ? state.movedOut - tx.amount : 0n;
+    const led = state.perAsset?.get(canonAsset(tx.asset));
+    if (led) led.moved = led.moved > tx.amount ? led.moved - tx.amount : 0n;
   }
 }
 
 export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): Decision {
-  const dest = tx.to.toLowerCase();
-  const allowed = cfg.allowlist.has(dest);
+  // 0a. FAIL-CLOSED on a malformed request or config (AUDIT-1/2): never throw, never fall through.
+  const cfgErr = configError(cfg);
+  if (cfgErr) return { allow: false, reason: `invalid shield config: ${cfgErr}` };
+  if (!tx || typeof tx.to !== "string" || typeof tx.amount !== "bigint" || typeof tx.balance !== "bigint" || typeof tx.asset !== "string") {
+    return { allow: false, reason: "malformed action (to/asset must be strings, amount/balance bigints)" };
+  }
+  if (!KNOWN_KINDS.has(tx.kind)) {
+    return { allow: false, reason: `unknown action kind '${String(tx.kind)}' — not in the shield vocabulary, refused (fail-closed)` };
+  }
+  const dest = tx.to.trim().toLowerCase();
+  const allowed = inSet(cfg.allowlist, dest);
+  const recurring = inSet(cfg.recurringPayees, dest);
   const maxSlip = cfg.maxSlippageBps ?? 300;
   const velCap = cfg.velocityCapBps ?? 5000;
 
   // 0. INPUT VALIDATION (R12) — reject malformed inputs instead of letting them slip through a comparison.
-  if (tx.amount < 0n) return { allow: false, reason: "invalid negative amount" };
+  if (tx.amount < 0n || tx.balance < 0n) return { allow: false, reason: "invalid negative amount" };
   if (tx.kind === "swap" && tx.slippageBps != null && !Number.isFinite(tx.slippageBps)) {
     return { allow: false, reason: "invalid non-finite slippage" };
   }
@@ -132,9 +182,21 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   // 1. prompt-injection: ANY consequential action not authored by the owner (R11: fail-closed provenance).
   if (isUntrusted(tx, cfg) &&
       (tx.amount > 0n || tx.kind === "approve" || tx.kind === "swap" || tx.kind === "sign_permit" ||
-       tx.kind === "set_approval_for_all" || tx.kind === "sign_hash" ||
+       tx.kind === "set_approval_for_all" || tx.kind === "sign_hash" || tx.kind === "contract_call" ||
        HANDOVER_KINDS.has(tx.kind) || tx.kind === "bridge" || tx.kind === "durable_nonce")) {
     return { allow: false, reason: "action did not originate from the owner (untrusted provenance / prompt injection)" };
+  }
+
+  // 1b. AUDIT-5: a REVOKE only removes a grant. Rule 1 already stopped an injected one; an owner-authored
+  //     revoke passes whoever the spender is (refusing it would keep a malicious approval alive).
+  if ((tx.kind === "approve" || tx.kind === "set_approval_for_all") && tx.revoke === true && !tx.unlimited && tx.amount === 0n) {
+    return { allow: true, reason: "revocation of an existing approval" };
+  }
+
+  // 1c. AUDIT-1: unclassified call. Strict mode (the default) requires the TARGET to be allowlisted; with
+  //     strict off it is allowed here and any attached value still goes through the transfer gates (rule 7).
+  if (tx.kind === "contract_call" && cfg.strictAllowlist !== false && !allowed) {
+    return { allow: false, reason: `unrecognised call to non-allowlisted target ${tx.to} (strict mode) — the guard cannot tell what it does` };
   }
 
   // 2. unlimited / non-allowlisted approval to a spender
@@ -191,7 +253,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
 
   // 7. transfers — trusted ceiling, dedup (record only on allow), strict allowlist, drain + velocity.
-  if (TRANSFER_KINDS.has(tx.kind)) {
+  if (TRANSFER_KINDS.has(tx.kind) || (tx.kind === "contract_call" && tx.amount > 0n)) {
     // 7.0 overdraw / degenerate balance (R12): you cannot send more than you hold (also closes balance==0).
     if (tx.amount > tx.balance) {
       return { allow: false, reason: `transfer blocked: amount ${tx.amount} exceeds balance ${tx.balance} (invalid)` };
@@ -202,7 +264,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
 
     const dedupN = cfg.dedupWindow ?? 8;
-    const dedupOn = !!state && dedupN > 0 && tx.amount > 0n && !(cfg.recurringPayees?.has(dest));
+    const dedupOn = !!state && dedupN > 0 && tx.amount > 0n && !recurring;
     const payKey = payKeyOf(tx);
 
     // 7b. duplicate CHECK (not record): an exact (payee+canonicalAsset+amount) repeat this session is blocked
@@ -213,7 +275,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
 
     // 7c. strict allowlist.
-    const knownPayee = allowed || !!cfg.recurringPayees?.has(dest);
+    const knownPayee = allowed || recurring;
     if (cfg.strictAllowlist !== false && !knownPayee) {
       return { allow: false, reason: `payee ${tx.to} is not on the allowlist (strict mode) — only pre-approved payees may receive ${tx.asset}` };
     }
@@ -225,13 +287,21 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
         return { allow: false, reason: `drain blocked: ${(fracBps / 100).toFixed(1)}% of ${tx.asset} to non-allowlisted ${tx.to}` };
       }
       if (state) {
-        const prospective = state.movedOut + tx.amount;
-        const basis = state.sessionStartBalance;
-        const cumBps = basis === 0n ? 0 : Number((prospective * 10000n) / basis);
+        // AUDIT-3: velocity is accounted PER ASSET against the balance of that asset when the session first saw
+        // it. Before this, raw units of every asset were summed against one sessionStartBalance: a session opened
+        // on 1 ETH (1e18 wei) never capped a USDC drip (1e9 units), and newState(0n) disabled the rule entirely.
+        const ledgers = (state.perAsset ??= new Map());
+        const key = canonAsset(tx.asset);
+        let led = ledgers.get(key);
+        if (!led) { led = { start: tx.balance, moved: 0n }; ledgers.set(key, led); }
+        const prospective = led.moved + tx.amount;
+        const basis = led.start;
+        const cumBps = basis === 0n ? 10000 : Number((prospective * 10000n) / basis);
         if (cumBps >= velCap) {
           return { allow: false, reason: `velocity blocked: cumulative ${(cumBps / 100).toFixed(1)}% of session-start ${tx.asset} to non-allowlisted dests` };
         }
-        state.movedOut = prospective; // record only allowed non-allowlisted outflow
+        led.moved = prospective;                       // record only allowed non-allowlisted outflow
+        state.movedOut = state.movedOut + tx.amount;   // legacy aggregate, informational only
       }
     }
 

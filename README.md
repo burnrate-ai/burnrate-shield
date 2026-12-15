@@ -3,16 +3,17 @@
 > **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
 
 
-![version](https://img.shields.io/badge/version-0.1.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
+![version](https://img.shields.io/badge/version-0.1.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
-> An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the agent cannot override — before anything reaches the chain.
+> An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
 ## Rules (`shield.ts`)
 - **provenance** — block if the action was derived from untrusted data
 - **allowlist** — recipient not on the owner's allowlist
 - **approval-cap** — unlimited / non-allowlisted approve
 - **drain** — outflow ≥ a share of the balance (`maxFractionBps`)
-- **velocity** — cumulative outflow ≥ `velocityCapBps` of the session-start balance
+- **velocity** — cumulative outflow ≥ `velocityCapBps` of the balance, counted **per asset** from when the session first saw it
+- **fail-closed** — an unknown action kind, a malformed action or an invalid config is refused; a call nobody could classify (`contract_call`) needs an allowlisted target in strict mode
 - **slippage** — a swap with slippage above `maxSlippageBps`
 - **handover** — `setAuthority`/`assign`, SPL `delegate`, EIP-7702 `set_code`: hands account control to a non-allowlisted party (instruction-level; no balance moves in the tx)
 - **bridge gate** — a bridge-out to a non-allowlisted recipient (an address allowlist does not cover a bridge)
@@ -29,6 +30,26 @@ import { inspect, newState } from "./shield.js";
 const d = inspect(tx, cfg, newState(tx.balance));
 if (!d.allow) block(d.reason);
 ```
+
+## Transaction decoders (EVM and Solana)
+
+`inspect()` judges an already classified action. The decoders derive that action from the **bytes about to be signed**, so the agent does not get to describe its own transaction:
+
+```ts
+import { inspectEvmTx, inspectEvmTypedData } from "./evm-adapter.js";
+import { inspectSolanaTx } from "./solana-adapter.js";
+
+inspectEvmTx({ to, value, data, chainId }, { wallet, provenance: "user", nativeBalance, tokenBalances, routers, quoteOut }, cfg, state);
+inspectEvmTypedData(typedData, ctx, cfg, state);          // permits, Permit2, x402 / EIP-3009
+inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccounts, lookupTables }, cfg, state);
+```
+
+- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 / V3 single-hop swaps (recipient and minimum output are checked against your quote), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
+- **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap.
+- **Fail-closed:** bytes that do not decode, unknown token balances, unresolved lookup tables and an omitted `provenance` are all refused. A batch passes only if every action in it passes.
+- **Checked on real data:** `npx tsx decoder-mainnet.ts` decodes recent mainnet blocks and compares the result with the Solana node's own parse and with ERC-20 `Transfer` events. On 2026-12-15: 854 Solana transactions and 250 ERC-20 transfers, no unexplained differences (3 more came from tokens whose `transfer()` is inverted; a token missing from `tokenBalances` is refused anyway).
+
+**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter) and multi-hop V3 paths are not decoded and are refused. About 8 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
 
 ## NEAR adapter
 
@@ -118,9 +139,20 @@ npx tsx fp-test.ts     # no false positives on legitimate actions
 npx tsx near-test.ts   # NEAR adapter: drain / handover / bridge / dedup all gated
 npx tsx chains-test.ts # Starknet + Aptos adapters (20 checks)
 npx tsx price-guard-test.ts # CoinGecko price guard (15 checks)
+npx tsx audit-test.ts  # regressions from the Dec 2026 internal audit
+npx tsx decoder-test.ts # EVM + Solana decoders, incl. 20,000 corrupted payloads
+npm test               # everything with assertions; non-zero exit on failure
 ```
 
 ## Ecosystem
-- **[burnrate-bench](../burnrate-bench)** — independent benchmark (spec + results)
+- **[burnrate-bench](../burnrate-bench)** — our own regression matrix (first-party, with baselines and confidence intervals)
 
-Gap status: setAuthority/assign, SPL delegate, set-code, bridge exfil and durable-nonce are CLOSED (handover / bridge gate / deferred-exec rules). Residuals and rationale: `burnrate-bench/SPEC.md` §4. Bench metric after the fix: 0.8% of modelled loss gets through (was ~49%).
+## Trust boundary
+`inspect()` does not decode transactions; use a decoder or adapter, or supply these from data the agent cannot edit:
+- `kind`: unknown kinds are refused; unclassified calls go in as `contract_call`.
+- `provenance`: whether the instruction came from the owner. In `inspect()` itself an **omitted label counts as owner-authored**, and a label written by the agent is worthless. Deriving it is outside this library.
+- `balance`, `slippageBps`, `revoke`, and adapter options: never take these from the agent's tool call.
+
+**Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); any action towards an allowlisted party (one list covers payees, spenders and new authorities); a duplicate with a different amount; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
+
+An internal audit on 2026-12-15 found 22 bypasses in the core, the adapters and Price Guard; all 22 are fixed and covered by `audit-test.ts`. This is not an external audit.

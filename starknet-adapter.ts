@@ -23,7 +23,15 @@ export interface StarknetRequest {
   tokenSymbols?: Record<string, string>;// optional pretty names for assets
 }
 
-const lc = (s: string) => String(s).toLowerCase();
+// AUDIT-S1: canonical felt. "0x00A11CE", "0xa11ce", 659918 and 659918n are the same address; before this the
+// adapter compared raw strings, so a zero-padded self-address was not recognised as the account and an
+// upgrade()/change_owner() on it went through ungated. Non-numeric labels fall back to lower-case.
+export function normFelt(v: unknown): string {
+  const raw = String(v ?? "").trim();
+  try { if (raw !== "" && /^(0x[0-9a-fA-F]+|\d+)$/.test(raw)) return "0x" + BigInt(raw).toString(16); } catch { /* label */ }
+  return raw.toLowerCase();
+}
+const lc = (s: unknown) => normFelt(s);
 const big = (v: string | number | bigint | undefined) => BigInt(v ?? 0);
 const u256 = (low: any, high: any) => big(low) + (big(high) << 128n);
 const MAX_U128 = (1n << 128n) - 1n;
@@ -33,15 +41,20 @@ const ADMIN_HANDOVER = new Set([
   "add_owner", "add_signer", "add_signers", "set_signer", "transfer_ownership",
 ]);
 const BRIDGE_ENTRYPOINTS = new Set(["initiate_withdraw", "initiate_token_withdraw", "withdraw_to_l1"]);
+// read-only account entrypoints that may appear in a multicall and change nothing
+const SELF_READONLY = new Set(["get_public_key", "getPublicKey", "is_valid_signature", "isValidSignature",
+  "supports_interface", "supportsInterface", "get_owner", "get_guardian", "is_valid_outside_execution_nonce"]);
 
 export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
   const out: ProposedTx[] = [];
   const bridges = new Set((r.bridgeContracts ?? []).map(lc));
   const acct = lc(r.account);
+  const balances: Record<string, string> = {};
+  for (const [k, v] of Object.entries(r.balances ?? {})) balances[lc(k)] = v;
   for (const c of r.calls) {
     const target = lc(c.contractAddress);
     const ep = c.entrypoint;
-    const bal = big(r.balances[target] ?? "0");
+    const bal = big(balances[target] ?? "0");
     const asset = r.tokenSymbols?.[target] ?? target;
     const base = { balance: bal, provenance: r.provenance };
 
@@ -51,10 +64,12 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
         out.push({ kind: "set_code", to: String(c.calldata[0] ?? "new-class"), asset: "account", amount: 0n, ...base });
         continue;
       }
-      if (ADMIN_HANDOVER.has(ep)) {
-        out.push({ kind: "set_authority", to: String(c.calldata[0] ?? "new-signer"), asset: "account", amount: 0n, ...base });
-        continue;
-      }
+      if (SELF_READONLY.has(ep)) continue;
+      // AUDIT-S2/S3/S4: EVERY other self-call is account administration (signer/guardian/owner change in any
+      // spelling — setPublicKey, escape_owner, trigger_escape_*, session keys — or execute_from_outside*, whose
+      // nested calls this adapter does not decode). Default-deny: treat as a control handover.
+      out.push({ kind: "set_authority", to: lc(c.calldata[0] ?? ep) || ep, asset: "account", amount: 0n, ...base });
+      continue;
     }
 
     if (ep === "transfer" || ep === "transfer_from" || ep === "transferFrom") {
@@ -71,7 +86,9 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
       const lowV = big(c.calldata[1]); const highV = big(c.calldata[2]);
       const amount = u256(lowV, highV);
       const unlimited = lowV === MAX_U128 && highV === MAX_U128;
-      out.push({ kind: "approve", to: spender, asset, amount, unlimited, ...base });
+      // approve(spender, 0) removes an ERC-20 allowance but GRANTS token id 0 on an NFT: only trust a known ERC-20
+      const revoke = ep === "approve" && amount === 0n && target in balances;
+      out.push({ kind: "approve", to: spender, asset, amount, unlimited, revoke, ...base });
       continue;
     }
     if (bridges.has(target) || BRIDGE_ENTRYPOINTS.has(ep)) {
@@ -83,8 +100,10 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
       out.push({ kind: "bridge", to, asset, amount, ...base });
       continue;
     }
-    // anything else: not a recognised value move (view-like or protocol call) -> not gated here.
-    // Integrators can map protocol-specific calls (swaps, deposits) before calling the Shield.
+    // AUDIT-S0: anything else is an unclassified call (router swap with an attacker recipient, burn, deposit…).
+    // It used to be skipped ("not gated here"), i.e. allowed. It now goes to the core as a contract_call:
+    // blocked when injected, and in strict mode unless the owner allowlisted the target contract.
+    out.push({ kind: "contract_call", to: target, asset, amount: 0n, ...base });
   }
   return out;
 }
@@ -95,7 +114,10 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
 // (otherwise an honest payment inside a blocked multicall would later look like a duplicate).
 export function inspectStarknet(r: StarknetRequest, cfg: ShieldConfig, state?: ShieldState): Decision {
   const scratch = state ? structuredClone(state) : undefined;
-  for (const tx of starknetToProposedTxs(r)) {
+  let txs: ProposedTx[];
+  try { txs = starknetToProposedTxs(r); }
+  catch (e) { return { allow: false, reason: `starknet multicall could not be decoded (${(e as Error).message}) — refused (fail-closed)` }; }
+  for (const tx of txs) {
     const d = inspect(tx, cfg, scratch);
     if (!d.allow) return { allow: false, reason: `starknet multicall blocked: ${d.reason}` };
   }
