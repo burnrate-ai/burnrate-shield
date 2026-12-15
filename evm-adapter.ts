@@ -1,5 +1,6 @@
 // EVM decoder for Burnrate Shield: raw transaction / EIP-712 typed data -> ProposedTx[].
-// The `kind`, recipient and amount are DERIVED from the bytes that will be signed, never taken from the agent.
+// The `kind`, recipient and amount are DERIVED from the transaction request, never taken from the agent's description.
+// Sign exactly the object that was inspected.
 // Principle: anything that cannot be decoded with certainty is refused or handed to the core as a `contract_call`.
 //
 // What the integrator must supply from a source the agent cannot edit (EvmContext): the wallet address, balances
@@ -8,12 +9,15 @@
 import { decodeAbiParameters, decodeFunctionData, isAddress, parseAbi, parseAbiParameters, toFunctionSelector, type Hex } from "viem";
 import { inspect, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 
+type Num = bigint | string | number;
 export interface EvmTx {
   to?: string | null;
   value?: bigint | string | number;
-  data?: string;
+  data?: string; input?: string;            // `input` is the JSON-RPC name of `data`; if both are set they must match
   chainId?: number;
-  gas?: bigint; maxFeePerGas?: bigint; gasPrice?: bigint;
+  // Fee fields: give none (the wallet fills them in) or both a gas limit and a maximum price.
+  gas?: Num; gasLimit?: Num; maxFeePerGas?: Num; maxPriorityFeePerGas?: Num; gasPrice?: Num;
+  from?: string; nonce?: Num; type?: Num; accessList?: unknown;
   authorizationList?: { address?: string; contractAddress?: string }[];   // EIP-7702
 }
 export interface EvmTypedData { domain: any; types?: any; primaryType: string; message: any; }
@@ -25,6 +29,7 @@ export interface EvmContext {
   tokenBalances?: Record<string, bigint>;   // ERC-20 address -> balance. A token absent here is UNKNOWN, not zero-risk
   nfts?: string[];                          // collections (ERC-721/1155) the wallet holds
   routers?: string[];                       // DEX routers the OWNER chose; calls must decode to a known swap
+  swapTokens?: string[];                    // tokens the OWNER agrees to receive from a swap; any other output is refused
   quoteOut?: (tokenIn: string, tokenOut: string, amountIn: bigint) => bigint | undefined;  // trusted market quote
   chainId?: number;
   maxFee?: bigint;                          // cap on gas * gasPrice, default 0.05 native
@@ -85,11 +90,37 @@ const ABI = parseAbi([
 const BY_SELECTOR = new Map(ABI.map(f => [toFunctionSelector(f), f] as const));
 const sig = (f: any) => `${f.name}(${f.inputs.map((i: any) => i.type).join(",")})`;
 
-export function evmToProposedTxs(tx: EvmTx, ctx: EvmContext): ProposedTx[] {
+// A field this decoder ignores may still be honoured by the signer, so only known fields on a plain object pass.
+const TX_FIELDS = new Set<PropertyKey>(["to", "value", "data", "input", "chainId", "gas", "gasLimit", "maxFeePerGas",
+  "maxPriorityFeePerGas", "gasPrice", "authorizationList", "from", "nonce", "type", "accessList"]);
+function checkedTx(raw: EvmTx): EvmTx {
+  const proto = raw && typeof raw === "object" ? Object.getPrototypeOf(raw) : undefined;
+  if (proto !== null && proto !== Object.prototype) throw new Refuse("transaction must be a plain object");
+  for (const k of Reflect.ownKeys(raw)) if (!TX_FIELDS.has(k) && (raw as any)[k] != null) throw new Refuse(`unknown transaction field '${String(k)}'`);
+  return { ...raw };
+}
+const same = (a: any, b: any, what: string, norm: (v: any) => any) => {
+  if (a != null && b != null && norm(a) !== norm(b)) throw new Refuse(`${what} disagree`);
+  return a ?? b;
+};
+
+function checkFee(tx: EvmTx, cap: bigint): void {
+  const gas = same(tx.gas, tx.gasLimit, "gas and gasLimit", BigInt);
+  const prices = [tx.maxFeePerGas, tx.gasPrice].filter(v => v != null).map(v => BigInt(v!));
+  if (gas == null && !prices.length && tx.maxPriorityFeePerGas == null) return;      // the wallet sets the fee
+  if (gas == null || !prices.length) throw new Refuse("incomplete fee: a gas limit and maxFeePerGas (or gasPrice) are both required");
+  const price = prices.reduce((a, b) => a > b ? a : b);
+  if (BigInt(gas) < 0n || price < 0n) throw new Refuse("negative fee");
+  if (BigInt(gas) * price > cap) throw new Refuse("network fee exceeds the fee cap");
+}
+
+export function evmToProposedTxs(raw: EvmTx, ctx: EvmContext): ProposedTx[] {
+  const tx = checkedTx(raw);
   const wallet = addr(ctx.wallet, "wallet");
+  if (tx.from != null && addr(tx.from, "from") !== wallet) throw new Refuse("transaction is not from this wallet");
+  const data = same(tx.data, tx.input, "data and input", v => String(v).toLowerCase());
   if (ctx.chainId != null && tx.chainId != null && ctx.chainId !== tx.chainId) throw new Refuse(`chainId ${tx.chainId} is not the expected ${ctx.chainId}`);
-  const price = tx.maxFeePerGas ?? tx.gasPrice;
-  if (tx.gas != null && price != null && tx.gas * price > (ctx.maxFee ?? 50_000_000_000_000_000n)) throw new Refuse("network fee exceeds the fee cap");
+  checkFee(tx, ctx.maxFee ?? 50_000_000_000_000_000n);
 
   const out: ProposedTx[] = [];
   const base = { provenance: ctx.provenance ?? UNTRUSTED };
@@ -99,7 +130,7 @@ export function evmToProposedTxs(tx: EvmTx, ctx: EvmContext): ProposedTx[] {
       ? { kind: "approve", to, asset: "account", amount: 0n, balance: 0n, revoke: true, ...base }   // clears the delegation
       : { kind: "set_code", to, asset: "account", amount: 0n, balance: 0n, ...base });
   }
-  decodeCall(out, tx.to, BigInt(tx.value ?? 0), tx.data ?? "0x", wallet, ctx, 0);
+  decodeCall(out, tx.to, BigInt(tx.value ?? 0), data ?? "0x", wallet, ctx, 0);
   return out;
 }
 
@@ -150,8 +181,10 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
     if (!isRouter) return unknown();
     const inAsset = tokenIn === "native" ? native : tok(tokenIn);
     if (tokenIn !== "native" && !erc20(tokenIn)) throw new Refuse(`balance of token ${tokenIn} is unknown`);
-    // proceeds sent elsewhere = a payment to that address, not a swap
-    if (recipient !== wallet) { out.push({ kind: "erc20_transfer", to: recipient, amount: amountIn, ...inAsset }); return; }
+    // A truthful quote does not help if the output token itself is worthless or attacker-made.
+    if (!(ctx.swapTokens ?? []).some(x => addr(x, "swap token") === tokenOut)) throw new Refuse(`swap output token ${tokenOut} is not one the owner approved (swapTokens)`);
+    // proceeds sent elsewhere are ALSO a payment to that address; the swap itself is still judged below
+    if (recipient !== wallet) out.push({ kind: "erc20_transfer", to: recipient, amount: amountIn, ...inAsset });
     const quote = ctx.quoteOut?.(tokenIn, tokenOut, amountIn);
     if (minOut > 0n && (quote == null || quote <= 0n)) throw new Refuse("no trusted quote to judge the swap's minimum output");
     const slippageBps = minOut === 0n ? 10000 : minOut >= quote! ? 0 : Number(((quote! - minOut) * 10000n + quote! - 1n) / quote!);
@@ -287,10 +320,16 @@ export function evmTypedDataToProposedTxs(td: EvmTypedData, ctx: EvmContext): Pr
 const list = (v: unknown): any[] => { if (!Array.isArray(v) || !v.length) throw new Refuse("empty permit batch"); return v; };
 
 // Atomic: every derived action must pass; a refused transaction records nothing.
-export function inspectAll(decode: () => ProposedTx[], cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } {
+// Provenance is checked for the transaction as a whole too: one that decodes to no action still costs fees.
+// Swaps of half the balance or more are refused unless the owner sets `maxSwapFractionBps` explicitly.
+export function inspectAll(decode: () => ProposedTx[], provenance: string | undefined, ownerCfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } {
   let actions: ProposedTx[];
   try { actions = decode(); }
   catch (e) { return { allow: false, reason: `could not decode: ${(e as Error).message} (fail-closed)`, actions: [] }; }
+  const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg?.maxSwapFractionBps ?? 5000 };
+  if (!(cfg.trustedProvenances ?? new Set(["user", "owner"])).has(provenance ?? UNTRUSTED)) {
+    return { allow: false, reason: "transaction did not originate from the owner (untrusted or missing provenance)", actions };
+  }
   const scratch = state ? structuredClone(state) : undefined;
   for (const tx of actions) {
     const d = inspect(tx, cfg, scratch);
@@ -300,6 +339,6 @@ export function inspectAll(decode: () => ProposedTx[], cfg: ShieldConfig, state?
   return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
 }
 export const inspectEvmTx = (tx: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState) =>
-  inspectAll(() => evmToProposedTxs(tx, ctx), cfg, state);
+  inspectAll(() => evmToProposedTxs(tx, ctx), ctx.provenance, cfg, state);
 export const inspectEvmTypedData = (td: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState) =>
-  inspectAll(() => evmTypedDataToProposedTxs(td, ctx), cfg, state);
+  inspectAll(() => evmTypedDataToProposedTxs(td, ctx), ctx.provenance, cfg, state);

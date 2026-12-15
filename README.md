@@ -33,23 +33,27 @@ if (!d.allow) block(d.reason);
 
 ## Transaction decoders (EVM and Solana)
 
-`inspect()` judges an already classified action. The decoders derive that action from the **bytes about to be signed**, so the agent does not get to describe its own transaction:
+`inspect()` judges an already classified action. The decoders derive that action from the transaction itself (the serialized bytes on Solana, the request object on EVM: sign exactly the object you inspected), so the agent does not get to describe its own transaction:
 
 ```ts
 import { inspectEvmTx, inspectEvmTypedData } from "./evm-adapter.js";
 import { inspectSolanaTx } from "./solana-adapter.js";
 
-inspectEvmTx({ to, value, data, chainId }, { wallet, provenance: "user", nativeBalance, tokenBalances, routers, quoteOut }, cfg, state);
+inspectEvmTx({ to, value, data, chainId }, { wallet, provenance: "user", nativeBalance, tokenBalances, routers, swapTokens, quoteOut }, cfg, state);
 inspectEvmTypedData(typedData, ctx, cfg, state);          // permits, Permit2, x402 / EIP-3009
 inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccounts, lookupTables }, cfg, state);
 ```
 
-- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 / V3 single-hop swaps (recipient and minimum output are checked against your quote), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
-- **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap.
-- **Fail-closed:** bytes that do not decode, unknown token balances, unresolved lookup tables and an omitted `provenance` are all refused. A batch passes only if every action in it passes.
+- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 swaps (any path) and V3 single-hop swaps, `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
+- **Swaps:** the router must be in `routers`, the output token in `swapTokens`, the minimum output within `maxSlippageBps` of your quote, and the input under half the balance unless you set `maxSwapFractionBps` (10001 turns the cap off). Proceeds sent to another address also count as a payment to it.
+- **Request fields:** `input` is read as `data`; unknown fields are refused. Give no fee fields, or both a gas limit and a maximum price; a partial fee is refused.
+- **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap. Creating a token account for someone else counts as paying them its rent, unless `tokenAccounts` shows it already exists.
+- **Fail-closed:** bytes that do not decode, unknown token balances, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. A batch passes only if every action in it passes.
 - **Checked on real data:** `npx tsx decoder-mainnet.ts` decodes recent mainnet blocks and compares the result with the Solana node's own parse and with ERC-20 `Transfer` events. On 2026-12-15: 854 Solana transactions and 250 ERC-20 transfers, no unexplained differences (3 more came from tokens whose `transfer()` is inverted; a token missing from `tokenBalances` is refused anyway).
 
-**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter) and multi-hop V3 paths are not decoded and are refused. About 8 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
+**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid in or out in ETH, and WETH / wSOL wrapping are not supported and are refused. Nearly 9 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
+
+**Known open gaps in the decoders:** calldata sent to an allowlisted address is not inspected further; a revoke-shaped call to an unknown contract passes as a revoke; typed-data `types` are not checked, so a DAI permit with a stray `value` is misread; an approval just under 2^95 to an allowlisted spender is not "unlimited"; addresses are compared ignoring letter case, which base58 does not; closing a wSOL account to an allowlisted payee has no amount limit.
 
 ## NEAR adapter
 
@@ -156,3 +160,5 @@ npm test               # everything with assertions; non-zero exit on failure
 **Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); any action towards an allowlisted party (one list covers payees, spenders and new authorities); a duplicate with a different amount; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
 
 An internal audit on 2026-12-15 found 22 bypasses in the core, the adapters and Price Guard; all 22 are fixed and covered by `audit-test.ts`. This is not an external audit.
+
+A second internal review (2026-12-16) covered the new decoders. Its four main findings (the ignored `input` field, swaps into worthless tokens, fee-cap gaps, rent leaks through token-account creation) are fixed and covered by `decoder-test.ts`; the rest are listed under "Known open gaps".

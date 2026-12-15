@@ -10,7 +10,9 @@ export interface SolanaContext {
   wallet: string;
   provenance?: string;                                  // omitted = untrusted
   solBalance: bigint;                                   // lamports
-  tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint }>;  // read from RPC by the integrator
+  // Existing token accounts, read from RPC by the integrator. Include the payee's: an account missing here is assumed
+  // not to exist, so creating it for someone else counts as a payment of its rent.
+  tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint }>;
   lookupTables?: Record<string, string[]>;              // resolved address lookup tables used by the transaction
   maxPriorityFeeLamports?: bigint;                      // default 0.01 SOL
 }
@@ -22,6 +24,8 @@ const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const BUDGET = "ComputeBudget111111111111111111111111111111";
 const MEMO = new Set(["MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"]);
+
+const ATA_RENT = 2_039_280n;                             // rent of a 165-byte token account; Token-2022 accounts can cost more
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 export function base58(b: Uint8Array): string {
@@ -131,6 +135,7 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   };
   const handover = (kind: ProposedTx["kind"], to: string, asset: string) => out.push({ kind, to, asset, amount: 0n, balance: 0n, provenance });
 
+  const rent = new Map<string, bigint>();               // owner -> rent the wallet pays for accounts it will not own
   let cuPrice = 0n, cuLimit = 1_400_000n;
   for (const ix of instructions) {
     const { programId: p, data: d } = ix;
@@ -143,7 +148,11 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     if (MEMO.has(p)) continue;
 
     if (p === ATA) {
-      if (d.length === 0 || d[0] <= 1) continue;        // creates an account; rent only
+      if (d.length === 0 || d[0] <= 1) {                // the new account's owner can close it and keep the rent
+        const owner = acc(2);
+        if (acc(0) === wallet && owner !== wallet && !ctx.tokenAccounts?.[acc(1)]) rent.set(owner, (rent.get(owner) ?? 0n) + ATA_RENT);
+        continue;
+      }
       throw new Error("unsupported associated-token instruction");
     }
 
@@ -194,10 +203,11 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
 
     out.push({ kind: "contract_call", to: p, amount: 0n, ...sol });
   }
+  for (const [owner, lamports] of rent) paySol(wallet, owner, lamports);
   const fee = priorityFee ?? cuPrice * cuLimit / 1_000_000n;
   if (fee > (ctx.maxPriorityFeeLamports ?? 10_000_000n)) throw new Error(`priority fee of ${fee} lamports exceeds the fee cap`);
   return out;
 }
 
 export const inspectSolanaTx = (raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } =>
-  inspectAll(() => solanaToProposedTxs(raw, ctx), cfg, state);
+  inspectAll(() => solanaToProposedTxs(raw, ctx), ctx.provenance, cfg, state);

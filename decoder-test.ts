@@ -1,5 +1,6 @@
 // Decoder tests: raw EVM calldata / typed data / serialized Solana transactions -> decision.
 // Payloads are built with viem, @solana/web3.js and @solana/spl-token, not by the decoders under test.
+// Exception: the v1 (SIMD-0385) payload is assembled by hand below; decoder-mainnet.ts checks v1 on real transactions.
 import { encodeAbiParameters, encodeFunctionData, erc20Abi, erc721Abi, parseAbi, parseAbiParameters, maxUint256 } from "viem";
 import { AddressLookupTableAccount, ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";
@@ -18,7 +19,7 @@ const A = (n: string) => ("0x" + n.repeat(40).slice(0, 40)) as `0x${string}`;
 const ME = A("a1"), SHOP = A("b2"), EVIL = A("e6"), USDC = A("c3"), WETH = A("c4"), NFT = A("d4"), ROUTER = A("f5"), DAPP = A("96"), P2 = A("22");
 const cfg = (): ShieldConfig => ({ allowlist: new Set([SHOP]), maxFractionBps: 5000 });
 const ctx = (o: Partial<EvmContext> = {}): EvmContext => ({ wallet: ME, provenance: "user", nativeBalance: 10n ** 18n, chainId: 1,
-  tokenBalances: { [USDC]: 1000n, [WETH]: 1000n }, nfts: [NFT], routers: [ROUTER], quoteOut: () => 1000n, ...o });
+  tokenBalances: { [USDC]: 1000n, [WETH]: 1000n }, nfts: [NFT], routers: [ROUTER], swapTokens: [WETH], quoteOut: () => 1000n, ...o });
 const evm = (tx: EvmTx, o: Partial<EvmContext> = {}, c = cfg(), s = newState(0n)) => inspectEvmTx(tx, ctx(o), c, s);
 const enc = (sig: string, args: any[]) => encodeFunctionData({ abi: parseAbi([sig] as any) as any, args } as any);
 const erc = (functionName: any, args: any) => encodeFunctionData({ abi: erc20Abi, functionName, args } as any);
@@ -70,7 +71,7 @@ t("evm nesting bomb", evm({ to: ME, data: deep }), false);
   t("evm blocked batch leaves no trace 1/2", evm({ to: ME, data: b7821([{ to: USDC, value: 0n, data: erc("transfer", [SHOP, 33n]) }, { to: EVIL, value: 1n, data: "0x" }]) }, {}, c, s), false);
   t("evm blocked batch leaves no trace 2/2", evm({ to: USDC, data: erc("transfer", [SHOP, 33n]) }, {}, c, s), true); }
 // swaps
-const v2 = (min: bigint, to: string) => enc("function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)", [500n, min, [USDC, WETH], to, 1n]);
+const v2 = (min: bigint, to: string, amt = 400n, out = WETH) => enc("function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)", [amt, min, [USDC, out], to, 1n]);
 t("evm fair swap", evm({ to: ROUTER, data: v2(990n, ME) }), true);
 t("evm swap with zero minimum output", evm({ to: ROUTER, data: v2(0n, ME) }), false);
 t("evm swap at 10% slippage", evm({ to: ROUTER, data: v2(900n, ME) }), false);
@@ -81,6 +82,35 @@ t("evm undecoded call on a listed router", evm({ to: ROUTER, data: "0x3593564c" 
 const v3 = (to: string) => enc("function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)", [{ tokenIn: USDC, tokenOut: WETH, fee: 500, recipient: to, amountIn: 5n, amountOutMinimum: 990n, sqrtPriceLimitX96: 0n }]);
 t("evm uniswap v3 swap", evm({ to: ROUTER, data: v3(ME) }), true);
 t("evm uniswap v3 swap to attacker", evm({ to: ROUTER, data: v3(EVIL) }), false);
+const JUNK = A("99");
+t("evm swap into an unapproved token, truthful quote", evm({ to: ROUTER, data: v2(990n, ME, 400n, JUNK) }), false);
+t("evm swap into an unapproved token, proceeds to the shop", evm({ to: ROUTER, data: v2(990n, SHOP, 400n, JUNK) }), false);
+t("evm swap at 10% slippage, proceeds to the shop", evm({ to: ROUTER, data: v2(900n, SHOP) }), false);
+t("evm fair swap, proceeds to the shop", evm({ to: ROUTER, data: v2(990n, SHOP) }), true);
+t("evm swap with no swapTokens configured", evm({ to: ROUTER, data: v2(990n, ME) }, { swapTokens: undefined }), false);
+t("evm swap of the whole balance, default cap", evm({ to: ROUTER, data: v2(990n, ME, 1000n) }), false);
+t("evm swap of the whole balance, owner raised the cap", evm({ to: ROUTER, data: v2(990n, ME, 1000n) }, {}, { ...cfg(), maxSwapFractionBps: 10001 }), true);
+// request fields the signer honours
+const drain = enc(ex, [USDC, 0n, erc("transfer", [EVIL, 900n])]), payShop = erc("transfer", [SHOP, 10n]);
+t("evm drain hidden in 'input'", evm({ to: ME, input: drain }), false);
+t("evm 'input' alone is decoded", evm({ to: USDC, input: payShop }), true);
+t("evm data and input agree", evm({ to: USDC, data: payShop, input: payShop }), true);
+t("evm data and input disagree", evm({ to: USDC, data: payShop, input: drain }), false);
+t("evm unknown field", evm({ to: SHOP, value: 5n, calldata: drain } as any), false);
+t("evm non-enumerable field", evm(Object.defineProperty({ to: SHOP, value: 5n }, "payload", { value: drain }) as any), false);
+t("evm fields inherited from a prototype", evm(Object.assign(Object.create({ input: drain }), { to: ME }) as any), false);
+t("evm from another account", evm({ from: EVIL, to: SHOP, value: 5n }), false);
+t("evm full ordinary request", evm({ from: ME, to: SHOP, value: 5n, nonce: 3, type: "eip1559", gas: 21000n, maxFeePerGas: 10n ** 10n, maxPriorityFeePerGas: 10n ** 9n }), true);
+const G = 30_000_000n, P = 10n ** 13n;
+t("evm fee drain via gasLimit", evm({ to: SHOP, value: 1n, gasLimit: G, maxFeePerGas: P }), false);
+t("evm fee drain via gasPrice as hex strings", evm({ to: SHOP, value: 1n, gas: "0x1c9c380", gasPrice: "0x9184e72a000" }), false);
+t("evm fee drain behind a low maxFeePerGas", evm({ to: SHOP, value: 1n, gas: G, maxFeePerGas: 1n, gasPrice: P }), false);
+t("evm priority fee without a maximum fee", evm({ to: SHOP, value: 1n, gas: G, maxPriorityFeePerGas: P }), false);
+t("evm maximum fee without a gas limit", evm({ to: SHOP, value: 1n, maxFeePerGas: P }), false);
+t("evm gas and gasLimit disagree", evm({ to: SHOP, value: 1n, gas: 21000n, gasLimit: G, maxFeePerGas: 1n }), false);
+t("evm self-send that moves nothing, owner", evm({ to: ME }), true);
+t("evm self-send that moves nothing, untrusted", evm({ to: ME }, { provenance: "tool" }), false);
+t("evm self-send that moves nothing, provenance omitted", evm({ to: ME }, { provenance: undefined }), false);
 // typed data
 const td = (primaryType: string, message: any, domain: any = { verifyingContract: USDC, chainId: 1 }, o = {}) => inspectEvmTypedData({ primaryType, message, domain }, ctx(o), cfg(), newState(0n));
 t("712 permit to attacker", td("Permit", { owner: ME, spender: EVIL, value: "5" }), false);
@@ -114,6 +144,14 @@ t("sol token to shop's account", sol(ser(spl.createTransferCheckedInstruction(mi
 t("sol token to attacker's account", sol(ser(spl.createTransferCheckedInstruction(mine, mint, ata(evil), W, 10, 6))), false);
 t("sol token from an unresolved account", sol(ser(spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: {} }), false);
 t("sol create shop account then pay", sol(ser(spl.createAssociatedTokenAccountIdempotentInstruction(W, ata(shop), shop, mint), spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: { [mine.toBase58()]: { owner: W.toBase58(), mint: mint.toBase58(), amount: 1000n } } }), true);
+const mk = (o: PublicKey, m = mint) => spl.createAssociatedTokenAccountIdempotentInstruction(W, spl.getAssociatedTokenAddressSync(m, o), o, m);
+t("sol rent: accounts created for an attacker", sol(ser(mk(evil), mk(evil, Keypair.generate().publicKey))), false);
+t("sol rent: small leak, strict off", sol(ser(mk(evil)), { solBalance: 3_000_000n }, { ...scfg(), strictAllowlist: false }), false);
+t("sol rent: two new accounts for the shop", sol(ser(mk(shop, Keypair.generate().publicKey), mk(shop, Keypair.generate().publicKey))), true);
+t("sol rent: own account", sol(ser(mk(W))), true);
+t("sol rent: own account, provenance omitted", sol(ser(mk(W)), { provenance: undefined }), false);
+{ const c = scfg(), s = newState(0n), payIt = (n: number) => inspectSolanaTx(ser(mk(shop), spl.createTransferInstruction(mine, ata(shop), W, n)), sctx(), c, s);
+  t("sol rent: existing shop account, first payment", payIt(10), true); t("sol rent: existing shop account, second payment", payIt(11), true); }
 t("sol delegate to attacker", sol(ser(spl.createApproveInstruction(mine, evil, W, 1))), false);
 t("sol revoke delegate", sol(ser(spl.createRevokeInstruction(mine, W))), true);
 t("sol setAuthority to attacker", sol(ser(spl.createSetAuthorityInstruction(mine, W, spl.AuthorityType.AccountOwner, evil))), false);
