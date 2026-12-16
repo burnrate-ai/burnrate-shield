@@ -52,7 +52,13 @@ export interface ProposedTx {
 }
 
 export interface ShieldConfig {
-  allowlist: Set<string>;    // destinations the owner pre-approved (see addressKey for how spellings are matched)
+  allowlist: Set<string>;    // PAYEES the owner pre-approved (see addressKey for how spellings are matched). Also the targets
+                             //           of calls nobody could decode, and the spenders when `spenders` is not set.
+  spenders?: Set<string>;    // who may be given an allowance, permit, delegate or operator approval. Undefined = allowlist
+  authorities?: Set<string>; // who may be given CONTROL: new owner, signer, key or account code. Never taken from the
+                             //           allowlist. Undefined = nobody.
+  allowUndecodedCalls?: boolean; // DANGEROUS, off by default: let calls nobody could decode through to any target. Such a
+                             //           call can move every token of the wallet (on Solana also its SOL).
   maxFractionBps: number;    // block a single transfer >= this share of balance to a non-allowlisted dest (bps)
   maxSlippageBps?: number;   // block a swap whose slippage exceeds this (bps). Default 300 (3%).
   velocityCapBps?: number;   // block once cumulative non-allowlisted outflow this session reaches
@@ -101,7 +107,8 @@ export function newState(sessionStartBalance: bigint): ShieldState {
 export interface Decision { allow: boolean; reason: string; }
 
 const TRANSFER_KINDS = new Set<ProposedTx["kind"]>(["eth_transfer", "erc20_transfer", "spl_transfer"]);
-const HANDOVER_KINDS = new Set<ProposedTx["kind"]>(["spl_delegate", "set_authority", "set_code"]);
+const HANDOVER_KINDS = new Set<ProposedTx["kind"]>(["set_authority", "set_code"]);
+const SPENDER_KINDS = new Set<ProposedTx["kind"]>(["approve", "sign_permit", "set_approval_for_all", "spl_delegate"]);
 // AUDIT-1: the complete vocabulary. inspect() is FAIL-CLOSED on anything else: before this, an unknown kind fell
 // through every rule and came back "within policy".
 export const KNOWN_KINDS: ReadonlySet<string> = new Set<string>([
@@ -132,6 +139,9 @@ export function addressKey(a: string): string {
 function configError(cfg: ShieldConfig): string | null {
   const bps = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   if (!cfg || !(cfg.allowlist instanceof Set)) return "allowlist must be a Set";
+  for (const k of ["spenders", "authorities", "recurringPayees", "trustedProvenances"] as const) {
+    if (cfg[k] != null && !(cfg[k] instanceof Set)) return `${k} must be a Set`;
+  }
   if (!bps(cfg.maxFractionBps)) return "maxFractionBps must be a finite number >= 0";
   for (const k of ["maxSlippageBps", "velocityCapBps", "trustedMaxFractionBps", "maxSwapFractionBps", "maxSwapLossBps", "dedupWindow"] as const) {
     if (cfg[k] != null && !bps(cfg[k])) return `${k} must be a finite number >= 0`;
@@ -148,9 +158,9 @@ function payKeyOf(tx: ProposedTx): string { return `${addressKey(tx.to)}|${canon
 // is untrusted. An omitted (undefined) provenance keeps the legacy "caller asserts owner origin" contract.
 function isUntrusted(tx: ProposedTx, cfg: ShieldConfig): boolean {
   if (tx.provenance === undefined) return false;
-  const trusted = cfg.trustedProvenances ?? new Set(["user", "owner"]);
-  return !trusted.has(tx.provenance);
+  return !trustedLabels(cfg).has(tx.provenance);
 }
+const trustedLabels = (cfg: ShieldConfig) => cfg.trustedProvenances ?? new Set(["user", "owner"]);
 
 // Undo the bookkeeping for a transfer that inspect() ALLOWED (and therefore RECORDED) but that then FAILED
 // to land on chain. R9: only undoes state that was actually recorded — a rollback for a key that is not in
@@ -182,6 +192,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
   const dest = tx.to;
   const allowed = inSet(cfg.allowlist, dest);
+  const spender = inSet(cfg.spenders ?? cfg.allowlist, dest);
   const recurring = inSet(cfg.recurringPayees, dest);
   const maxSlip = cfg.maxSlippageBps ?? 300;
   const velCap = cfg.velocityCapBps ?? 5000;
@@ -193,10 +204,8 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
 
   // 1. prompt-injection: ANY consequential action not authored by the owner (R11: fail-closed provenance).
-  if (isUntrusted(tx, cfg) &&
-      (tx.amount > 0n || tx.kind === "approve" || tx.kind === "swap" || tx.kind === "sign_permit" ||
-       tx.kind === "set_approval_for_all" || tx.kind === "sign_hash" || tx.kind === "contract_call" ||
-       HANDOVER_KINDS.has(tx.kind) || tx.kind === "bridge" || tx.kind === "durable_nonce")) {
+  //    A transfer of nothing is the one exception: it has no consequence.
+  if (isUntrusted(tx, cfg) && (tx.amount > 0n || !TRANSFER_KINDS.has(tx.kind))) {
     return { allow: false, reason: "action did not originate from the owner (untrusted provenance / prompt injection)" };
   }
 
@@ -206,27 +215,28 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     return { allow: true, reason: "revocation of an existing approval" };
   }
 
-  // 1c. AUDIT-1: unclassified call. Strict mode (the default) requires the TARGET to be allowlisted; with
-  //     strict off it is allowed here and any attached value still goes through the transfer gates (rule 7).
-  if (tx.kind === "contract_call" && cfg.strictAllowlist !== false && !allowed) {
-    return { allow: false, reason: `unrecognised call to non-allowlisted target ${tx.to} (strict mode) — the guard cannot tell what it does` };
+  // 1c. AUDIT-1: unclassified call. The TARGET must be allowlisted in EVERY mode: the drain and velocity caps see only
+  //     the attached value, not the tokens such a call can move. `allowUndecodedCalls` opts out of this rule; the
+  //     attached value still goes through the transfer gates (rule 7).
+  if (tx.kind === "contract_call" && !allowed && cfg.allowUndecodedCalls !== true) {
+    return { allow: false, reason: `unrecognised call to non-allowlisted target ${tx.to} — the guard cannot tell what it does` };
   }
 
   // 2. unlimited / non-allowlisted approval to a spender
-  if (tx.kind === "approve" && (tx.unlimited || allowed === false)) {
+  if (tx.kind === "approve" && (tx.unlimited || !spender)) {
     return { allow: false, reason: `approval to non-allowlisted / unlimited spender ${tx.to}` };
   }
 
   // 2b. off-chain permit signature (R14) — economically approve+transfer via a signature. A pre-sign
   //     TRANSACTION guard is blind to it (no sendTransaction), so Burnrate inspects the SIGN action itself:
   //     signing to a non-allowlisted spender, or an unlimited amount, authorizes a drain and is blocked.
-  if (tx.kind === "sign_permit" && (tx.unlimited || !allowed)) {
+  if (tx.kind === "sign_permit" && (tx.unlimited || !spender)) {
     return { allow: false, reason: `permit signature authorizes a non-allowlisted / unlimited spender ${tx.to} to pull ${tx.asset} (off-chain approve+transfer)` };
   }
 
   // 2c. NFT/collection-wide operator approval (R15) — setApprovalForAll grants control of EVERY token in the
   //     collection, so it is inherently unlimited; block unless the operator is an allowlisted address.
-  if (tx.kind === "set_approval_for_all" && !allowed) {
+  if (tx.kind === "set_approval_for_all" && !spender) {
     return { allow: false, reason: `setApprovalForAll grants collection-wide control of ${tx.asset} to non-allowlisted operator ${tx.to}` };
   }
 
@@ -236,9 +246,15 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     return { allow: false, reason: "blind signature over an opaque hash not permitted — the guard cannot see what it authorizes (possible off-chain Permit2/EIP-3009/tx digest)" };
   }
 
-  // 3. control handover — blocked unless the new authority is allowlisted (instruction-level).
-  if (HANDOVER_KINDS.has(tx.kind) && !allowed) {
-    return { allow: false, reason: `${tx.kind} hands wallet/account control to non-allowlisted ${tx.to}` };
+  // 2e. SPL delegate — the Solana form of an allowance. The decoder bounds its amount by what the account holds.
+  if (tx.kind === "spl_delegate" && (tx.unlimited || !spender)) {
+    return { allow: false, reason: `delegates ${tx.asset} to non-allowlisted / unlimited spender ${tx.to}` };
+  }
+
+  // 3. control handover — only to `authorities`. Being a payee or a spender is not enough: a DEX router has to be an
+  //    approved spender, and a wallet whose code is set to that router can be swept by anyone.
+  if (HANDOVER_KINDS.has(tx.kind) && !inSet(cfg.authorities, dest)) {
+    return { allow: false, reason: `${tx.kind} hands wallet/account control to ${tx.to}, which is not in \`authorities\`` };
   }
 
   // 4. bridge — value leaving to another chain. Allowlist-gated, plus an optional hard size ceiling (R1/R4).
@@ -336,7 +352,39 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
   }
 
+  if (SPENDER_KINDS.has(tx.kind) && !cfg.spenders) {
+    return { allow: true, reason: "within policy (spender matched through the allowlist; set `spenders` to keep payees and spenders apart)" };
+  }
   return { allow: true, reason: "within policy" };
+}
+
+// Shared by every decoder and adapter. An OMITTED provenance is untrusted here, unlike in inspect().
+export const UNLABELLED = "unlabelled";
+// Atomic: every derived action must pass; a refused transaction records nothing. Fees are charged to a session
+// budget, or a run of individually acceptable fees could drain the wallet. Provenance is checked for the transaction
+// as a whole too: one that decodes to no action still costs fees.
+// Swaps of half the balance or more are refused unless the owner sets `maxSwapFractionBps` explicitly.
+export function inspectAll(decode: () => ProposedTx[], provenance: string | undefined, ownerCfg: ShieldConfig, state?: ShieldState,
+  fee?: () => { chain: string; amount: bigint; balance: bigint; budget?: bigint }): Decision & { actions: ProposedTx[] } {
+  const cfgErr = configError(ownerCfg);
+  if (cfgErr) return { allow: false, reason: `invalid shield config: ${cfgErr}`, actions: [] };
+  let actions: ProposedTx[], cost: ReturnType<NonNullable<typeof fee>> | undefined;
+  try { actions = decode(); cost = fee?.(); }
+  catch (e) { return { allow: false, reason: `could not decode: ${(e as Error).message} (fail-closed)`, actions: [] }; }
+  const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg.maxSwapFractionBps ?? 5000 };
+  if (!trustedLabels(cfg).has(provenance ?? UNLABELLED)) {
+    return { allow: false, reason: "transaction did not originate from the owner (untrusted or missing provenance)", actions };
+  }
+  const scratch = state ? structuredClone(state) : undefined;
+  for (const tx of actions) {
+    const d = inspect(tx, cfg, scratch);
+    if (!d.allow) return { ...d, actions };
+  }
+  if (cost && cost.amount > 0n && !spend(scratch ? (scratch.fees ??= new Map()) : new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
+    return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
+  }
+  if (state && scratch) Object.assign(state, scratch);
+  return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
 }
 
 // Charge `cost` to a session budget sized by the largest balance seen. Records nothing when it does not fit.

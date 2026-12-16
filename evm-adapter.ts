@@ -7,7 +7,7 @@
 // read from an RPC, where the instruction came from (`provenance`), and the routers the owner uses.
 // An OMITTED provenance is treated as untrusted here (the core library treats it as owner-authored).
 import { decodeAbiParameters, decodeFunctionData, isAddress, parseAbi, parseAbiParameters, toFunctionSelector, type Hex } from "viem";
-import { inspect, spend, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
+import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 
 type Num = bigint | string | number;
 export interface EvmTx {
@@ -19,7 +19,7 @@ export interface EvmTx {
   // Fee fields: give none (the wallet fills them in) or both a gas limit and a maximum price.
   gas?: Num; gasLimit?: Num; maxFeePerGas?: Num; maxPriorityFeePerGas?: Num; gasPrice?: Num;
   from?: string; nonce?: Num; type?: Num; accessList?: unknown;
-  authorizationList?: { address?: string; contractAddress?: string }[];   // EIP-7702
+  authorizationList?: { address?: string; contractAddress?: string; chainId?: Num }[];   // EIP-7702
 }
 export interface EvmTypedData { domain: any; types?: any; primaryType: string; message: any; }
 
@@ -41,7 +41,6 @@ export interface EvmContext {
 }
 
 class Refuse extends Error {}
-const UNTRUSTED = "unlabelled";
 const UNLIMITED = 1n << 95n;                // above any real balance; catches 2^256-2 style "almost max" approvals
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
 const ZERO = "0x" + "0".repeat(40);
@@ -108,9 +107,16 @@ const TX_FIELDS = new Set<PropertyKey>(["to", "value", "data", "input", "chainId
 function checkedTx(raw: EvmTx): EvmTx {
   const proto = raw && typeof raw === "object" ? Object.getPrototypeOf(raw) : undefined;
   if (proto !== null && proto !== Object.prototype) throw new Refuse("transaction must be a plain object");
-  for (const k of Reflect.ownKeys(raw)) if (!TX_FIELDS.has(k) && (raw as any)[k] != null) throw new Refuse(`unknown transaction field '${String(k)}'`);
-  return { ...raw };
+  const tx: any = {};
+  for (const k of Reflect.ownKeys(raw)) {               // every field is read exactly once
+    const v = (raw as any)[k];
+    if (v == null) continue;
+    if (!TX_FIELDS.has(k)) throw new Refuse(`unknown transaction field '${String(k)}'`);
+    tx[k] = k === "account" ? (typeof v === "object" ? { address: v.address } : v) : k === "chain" ? { id: v.id } : structuredClone(v);
+  }
+  return tx;
 }
+const freeze = <T>(v: T): T => { if (v && typeof v === "object") { Object.values(v).forEach(freeze); Object.freeze(v); } return v; };
 const same = (a: any, b: any, what: string, norm: (v: any) => any) => {
   if (a != null && b != null && norm(a) !== norm(b)) throw new Refuse(`${what} disagree`);
   return a ?? b;
@@ -123,7 +129,8 @@ function checkFee(tx: EvmTx, cap: bigint): bigint {
   if (gas == null && !prices.length && tx.maxPriorityFeePerGas == null) return 0n;   // the wallet sets the fee
   if (gas == null || !prices.length) throw new Refuse("incomplete fee: a gas limit and maxFeePerGas (or gasPrice) are both required");
   const price = prices.reduce((a, b) => a > b ? a : b);
-  if (BigInt(gas) < 0n || price < 0n) throw new Refuse("negative fee");
+  // a wallet may replace a zero gas limit with its own estimate and keep the price
+  if (BigInt(gas) <= 0n || price < 0n) throw new Refuse("the gas limit must be positive and the price not negative");
   if (BigInt(gas) * price > cap) throw new Refuse("network fee exceeds the fee cap");
   return BigInt(gas) * price;
 }
@@ -139,9 +146,11 @@ export function evmToProposedTxs(raw: EvmTx, ctx: EvmContext): ProposedTx[] {
   checkFee(tx, ctx.maxFee ?? MAX_FEE);
 
   const out: ProposedTx[] = [];
-  const base = { provenance: ctx.provenance ?? UNTRUSTED };
+  const base = { provenance: ctx.provenance ?? UNLABELLED };
   for (const a of tx.authorizationList ?? []) {
     const to = addr(a.address ?? a.contractAddress, "7702 delegate");
+    // chain id 0 makes an authorization valid on EVERY chain
+    if (to !== ZERO && a.chainId != null && (BigInt(a.chainId) === 0n || (ctx.chainId != null && BigInt(a.chainId) !== BigInt(ctx.chainId)))) throw new Refuse("the 7702 authorization is not bound to the expected chain");
     out.push(to === ZERO
       ? { kind: "approve", to, asset: "account", amount: 0n, balance: 0n, revoke: true, ...base }   // clears the delegation
       : { kind: "set_code", to, asset: "account", amount: 0n, balance: 0n, ...base });
@@ -150,18 +159,21 @@ export function evmToProposedTxs(raw: EvmTx, ctx: EvmContext): ProposedTx[] {
   return noInfraPayee(out, ctx);
 }
 
-// Routers, Permit2 and token contracts are never payees: what they receive is lost or free for anyone to sweep. They
-// can still sit on the allowlist, which a router needs before it can be approved as a spender.
+// Routers, Permit2 and token contracts are never payees: what they receive is lost or free for anyone to sweep. Nor can
+// they be given control: they have public functions that hand out whatever "they" hold. Holds whatever the owner listed.
 function noInfraPayee(actions: ProposedTx[], ctx: EvmContext): ProposedTx[] {
   const infra = new Set([PERMIT2, ...[...(ctx.routers ?? []), ...(ctx.nfts ?? []), ...Object.keys(ctx.tokenBalances ?? {}), ...(ctx.wrappedNative ? [ctx.wrappedNative] : [])].map(x => x.toLowerCase())]);
-  for (const a of actions) if ((a.kind === "eth_transfer" || a.kind === "erc20_transfer") && infra.has(a.to)) throw new Refuse(`${a.to} is a router or token contract, not a payee`);
+  for (const a of actions) if (infra.has(a.to)) {
+    if (a.kind === "eth_transfer" || a.kind === "erc20_transfer") throw new Refuse(`${a.to} is a router or token contract, not a payee`);
+    if (a.kind === "set_code" || a.kind === "set_authority") throw new Refuse(`${a.to} is a router or token contract and must not control an account`);
+  }
   return actions;
 }
 
 function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: bigint, rawData: string, wallet: string, ctx: EvmContext, depth: number): void {
   if (depth > MAX_DEPTH) throw new Refuse("calls nested too deeply");
   if (value < 0n) throw new Refuse("negative value");
-  const provenance = ctx.provenance ?? UNTRUSTED;
+  const provenance = ctx.provenance ?? UNLABELLED;
   const native = { asset: "native", balance: ctx.nativeBalance, provenance };
   const data = rawData.toLowerCase() as Hex;
   if (!/^0x([0-9a-f]{2})*$/.test(data)) throw new Refuse("calldata is not valid hex");
@@ -376,7 +388,7 @@ function checkedLayout(td: EvmTypedData): string | null {
 // EIP-712. Known permits become sign_permit, EIP-3009 authorizations (x402 payments) become transfers, so payee,
 // cap and duplicate rules apply. Every other structure is an opaque signature and the core refuses it.
 export function evmTypedDataToProposedTxs(td: EvmTypedData, ctx: EvmContext): ProposedTx[] {
-  const provenance = ctx.provenance ?? UNTRUSTED;
+  const provenance = ctx.provenance ?? UNLABELLED;
   const m = td.message ?? {}, contract = td.domain?.verifyingContract;
   const chain = td.domain?.chainId;
   // signers drop or re-read a chainId of another type, so the signature would not be bound to the chain shown here
@@ -419,35 +431,32 @@ export function evmTypedDataToProposedTxs(td: EvmTypedData, ctx: EvmContext): Pr
 }
 const list = (v: unknown): any[] => { if (!Array.isArray(v) || !v.length) throw new Refuse("empty permit batch"); return v; };
 
-// Fees are charged to a session budget, or a run of individually acceptable fees could drain the wallet.
-// Atomic: every derived action must pass; a refused transaction records nothing.
-// Provenance is checked for the transaction as a whole too: one that decodes to no action still costs fees.
-// Swaps of half the balance or more are refused unless the owner sets `maxSwapFractionBps` explicitly.
-export function inspectAll(decode: () => ProposedTx[], provenance: string | undefined, ownerCfg: ShieldConfig, state?: ShieldState,
-  fee?: () => { chain: string; amount: bigint; balance: bigint; budget?: bigint }): Decision & { actions: ProposedTx[] } {
-  let actions: ProposedTx[];
-  try { actions = decode(); }
-  catch (e) { return { allow: false, reason: `could not decode: ${(e as Error).message} (fail-closed)`, actions: [] }; }
-  const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg?.maxSwapFractionBps ?? 5000 };
-  if (!(cfg.trustedProvenances ?? new Set(["user", "owner"])).has(provenance ?? UNTRUSTED)) {
-    return { allow: false, reason: "transaction did not originate from the owner (untrusted or missing provenance)", actions };
-  }
-  const scratch = state ? structuredClone(state) : undefined;
-  for (const tx of actions) {
-    const d = inspect(tx, cfg, scratch);
-    if (!d.allow) return { ...d, actions };
-  }
-  if (fee) {
-    const f = fee();
-    if (f.amount > 0n && !spend(scratch ? (scratch.fees ??= new Map()) : new Map(), f.chain, f.amount, f.balance, peak => f.budget ?? peak / 5n)) {
-      return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
-    }
-  }
-  if (state && scratch) Object.assign(state, scratch);
-  return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
+// `request` is a frozen copy of what was judged, present only when it is allowed. SIGN IT, not the object you passed in:
+// the original can change afterwards. It has no `account` / `chain` (your wallet client supplies them); `chainId` is set.
+export type EvmDecision<T> = Decision & { actions: ProposedTx[]; request?: T };
+
+export function inspectEvmTx(raw: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTx> {
+  let tx: EvmTx = {};
+  const d = inspectAll(() => evmToProposedTxs(tx = checkedTx(raw), ctx), ctx.provenance, cfg, state,
+    () => ({ chain: `evm:${ctx.chainId ?? ""}`, amount: checkFee(tx, ctx.maxFee ?? MAX_FEE), balance: ctx.nativeBalance, budget: ctx.maxSessionFee }));
+  if (!d.allow) return d;
+  const { account, chain, input, ...rest } = tx, chainId = tx.chainId ?? chain?.id ?? ctx.chainId, data = tx.data ?? input;
+  return { ...d, request: freeze({ ...rest, ...(data != null && { data }), ...(chainId != null && { chainId }) }) };
 }
-export const inspectEvmTx = (tx: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState) =>
-  inspectAll(() => evmToProposedTxs(tx, ctx), ctx.provenance, cfg, state,
-    () => ({ chain: `evm:${ctx.chainId ?? ""}`, amount: checkFee(checkedTx(tx), ctx.maxFee ?? MAX_FEE), balance: ctx.nativeBalance, budget: ctx.maxSessionFee }));
-export const inspectEvmTypedData = (td: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState) =>
-  inspectAll(() => evmTypedDataToProposedTxs(td, ctx), ctx.provenance, cfg, state);
+export function inspectEvmTypedData(raw: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTypedData> {
+  let td: EvmTypedData | undefined;
+  const d = inspectAll(() => evmTypedDataToProposedTxs(td = structuredClone(raw), ctx), ctx.provenance, cfg, state);
+  return d.allow ? { ...d, request: freeze(td) } : d;
+}
+// Signing an EIP-7702 authorization on its own. Anyone who holds the signature can put it into a transaction, so it is
+// judged exactly like a transaction that carries it.
+export type EvmAuthorization = { address?: string; contractAddress?: string; chainId?: Num; nonce?: Num };
+export function inspectEvmAuthorization(raw: EvmAuthorization, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmAuthorization> {
+  let auth: EvmAuthorization = {};
+  const d = inspectAll(() => {
+    auth = { address: same(raw.address, raw.contractAddress, "address and contractAddress", v => String(v).toLowerCase()), chainId: raw.chainId, nonce: raw.nonce };
+    if (auth.chainId == null) throw new Refuse("the authorization names no chain");
+    return evmToProposedTxs({ to: ctx.wallet, authorizationList: [auth] }, ctx);
+  }, ctx.provenance, cfg, state);
+  return d.allow ? { ...d, request: freeze(auth) } : d;
+}

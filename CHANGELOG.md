@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.2.0 (2026-12-16)
+
+Security fixes. **If you use 0.1.0 with a router on the `allowlist`, upgrade:** an EIP-7702 delegation of the wallet to that router was allowed, and Uniswap routers let anyone sweep what "they" hold.
+
+Breaking changes:
+
+- New lists `authorities` and `spenders`. Control of the wallet (ownership, proxy upgrade, EIP-7702, `setAuthority`, access keys) goes only to `authorities`, which is empty by default. Approvals, permits and delegates check `spenders`, or `allowlist` when `spenders` is not set.
+- Routers, Permit2 and token contracts are refused as new authorities even if listed.
+- A call nobody could decode needs an allowlisted target also with `strictAllowlist: false`. `allowUndecodedCalls: true` restores the old behaviour.
+- NEAR, Starknet and Aptos adapters take `(call, context, cfg, state)`. Balances and provenance moved out of the call object; an omitted provenance is refused; NEAR has no built-in DEX list, and a swap needs the owner's `swapLossBps`.
+- A gas limit of zero with a price is refused. Lists in the config that are not a `Set` are refused instead of throwing.
+
+Added:
+
+- Decisions carry `request`, a private copy of what was judged. Sign it instead of the original object.
+- `inspectEvmAuthorization` for EIP-7702 authorizations signed on their own.
+
+## 0.1.0
+
+First version.

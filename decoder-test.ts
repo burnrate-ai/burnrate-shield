@@ -5,14 +5,11 @@ import { encodeAbiParameters, encodeFunctionData, erc20Abi, erc721Abi, parseAbi,
 import { AddressLookupTableAccount, ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";
 import { newState, type ShieldConfig } from "./shield.js";
-import { inspectEvmTx, inspectEvmTypedData, type EvmContext, type EvmTx } from "./evm-adapter.js";
+import { inspectEvmAuthorization, inspectEvmTx, inspectEvmTypedData, type EvmContext, type EvmTx } from "./evm-adapter.js";
+import { check, equal, finish } from "./test-util.js";
 import { inspectSolanaTx, parseSolanaTransaction, type SolanaContext } from "./solana-adapter.js";
 
-let pass = 0, fail = 0;
-const t = (name: string, d: { allow: boolean; reason: string }, want: boolean) => {
-  if (d.allow === want) { pass++; return; }
-  fail++; console.log(`FAIL ${name}: wanted ${want ? "ALLOW" : "BLOCK"}, got ${d.allow ? "ALLOW" : "BLOCK"} (${d.reason})`);
-};
+const t = (name: string, d: { allow: boolean; reason: string }, want: boolean, why?: RegExp) => check(name, d, want, why);
 
 // ---------------------------------------------------------------- EVM
 const A = (n: string) => ("0x" + n.repeat(40).slice(0, 40)) as `0x${string}`;
@@ -235,6 +232,52 @@ const count = (name: string, got: number, want: number) => t(name, { allow: got 
   t("evm fee budget set by the owner", evm({ to: ME, ...fee }, { maxSessionFee: 10n ** 18n }, cfg(), s), true); }
 t("evm fee larger than a small wallet should spend", evm({ to: ME, gas: 21000n, maxFeePerGas: 10n ** 12n }, { nativeBalance: 10n ** 16n }), false);
 
+// control: a payee or an approved spender is not an authority, and a router never is, whatever the owner listed
+const BOSS = A("ab"), boss = () => ({ ...rc(), spenders: new Set([ROUTER]), authorities: new Set([BOSS, ROUTER, PERMIT2, USDC, NFT, WETH]) });
+const own = (f: string, to: string, pre: any[] = [], post: any[] = []) => ({ to: DAPP, data: enc(f, [...pre, to, ...post]) }), R0 = "0x" + "00".repeat(32);
+const controls: [string, (to: string) => EvmTx][] = [["7702 delegation", to => ({ to: ME, authorizationList: [{ address: to, chainId: 1 }] })], ["7702 delegation, contractAddress", to => ({ to: ME, authorizationList: [{ contractAddress: to }] })],
+  ["transferOwnership", to => own("function transferOwnership(address newOwner)", to)], ["changeAdmin", to => own("function changeAdmin(address newAdmin)", to)], ["grantRole", to => own("function grantRole(bytes32 role, address account)", to, [R0])],
+  ["upgradeTo", to => own("function upgradeTo(address impl)", to)], ["upgradeToAndCall", to => own("function upgradeToAndCall(address impl, bytes data)", to, [], ["0x"])]];
+for (const [name, make] of controls) {
+  t(`evm ${name} to an authority`, evm(make(BOSS), WE, boss()), true);
+  t(`evm ${name} to a payee`, evm(make(SHOP), WE, boss()), false, /not in `authorities`/);
+  for (const [what, to] of [["router", ROUTER], ["Permit2", PERMIT2], ["token", USDC], ["collection", NFT], ["wrapped token", WETH]]) t(`evm ${name} to a listed ${what}`, evm(make(to), WE, boss()), false, /must not control/);
+}
+t("evm payee who is not a spender", evm({ to: USDC, data: erc("approve", [SHOP, 5n]) }, {}, boss()), false, /approval to/);
+t("evm spender", evm({ to: USDC, data: erc("approve", [ROUTER, 5n]) }, {}, boss()), true);
+t("evm 7702 authorization for another chain", evm({ to: ME, authorizationList: [{ address: BOSS, chainId: 137 }] }, {}, boss()), false, /not bound/);
+t("evm 7702 authorization for every chain", evm({ to: ME, authorizationList: [{ address: BOSS, chainId: 0 }] }, { chainId: undefined }, boss()), false, /not bound/);
+const auth = (a: any, o = {}) => inspectEvmAuthorization(a, ctx(o), boss(), newState(0n));
+t("7702 signature for an authority", auth({ address: BOSS, chainId: 1, nonce: 0 }), true);
+t("7702 signature, contractAddress", auth({ contractAddress: BOSS, chainId: 1 }), true);
+t("7702 signature for a payee", auth({ address: SHOP, chainId: 1 }), false, /not in `authorities`/);
+t("7702 signature for a router", auth({ address: ROUTER, chainId: 1 }), false, /must not control/);
+t("7702 signature without a chain", auth({ address: BOSS }), false, /names no chain/);
+t("7702 signature for another chain", auth({ address: BOSS, chainId: 10 }), false, /not bound/);
+t("7702 signature, two different addresses", auth({ address: BOSS, contractAddress: EVIL, chainId: 1 }), false, /disagree/);
+t("7702 signature, provenance omitted", auth({ address: BOSS, chainId: 1 }, { provenance: undefined }), false, /provenance/);
+// with strict off an undecoded call is still refused: it can move tokens the caps never see
+const loose1 = { ...cfg(), strictAllowlist: false };
+for (const [name, tx] of [["ERC-677 transferAndCall", { to: USDC, data: enc("function transferAndCall(address to, uint256 value, bytes data)", [EVIL, 1000n, "0x"]) }], ["ERC-777 send", { to: USDC, data: enc("function send(address to, uint256 amount, bytes data)", [EVIL, 1000n, "0x"]) }],
+  ["burn", { to: USDC, data: enc("function burn(uint256 amount)", [1000n]) }], ["ERC-4626 redeem", { to: DAPP, data: enc("function redeem(uint256 shares, address receiver, address owner)", [1000n, EVIL, ME]) }]] as [string, EvmTx][]) {
+  t(`evm ${name}, strict off`, evm(tx, {}, loose1), false, /cannot tell/); t(`evm ${name}, undecoded calls allowed`, evm(tx, {}, { ...loose1, allowUndecodedCalls: true }), true); }
+t("evm zero gas limit with a huge price", evm({ to: SHOP, value: 1n, gas: 0, gasPrice: 10n ** 30n }), false, /gas limit must be positive/);
+t("evm negative gas price", evm({ to: SHOP, value: 1n, gas: 21000n, gasPrice: -1n }), false, /not negative/);
+t("evm trustedProvenances as an array", evm({ to: SHOP, value: 1n }, {}, { ...cfg(), trustedProvenances: ["user"] as any }), false, /must be a Set/);
+// the decision hands back what was judged
+const eq = (name: string, got: unknown, want: unknown) => equal(name, got, want);
+{ let n = 0; const shifty: any = { value: 1n, get to() { return n++ ? EVIL : SHOP; } }, d = evm(shifty);
+  t("evm getter that changes its answer", d, true); eq("evm a field is read once", n, 1); eq("evm the request holds the judged recipient", d.request!.to, SHOP); }
+{ const list = [{ address: BOSS, chainId: 1 }], d = evm({ to: ME, input: "0x", gasLimit: 21000n, gasPrice: 1n, account: { address: ME }, chain: { id: 1 }, authorizationList: list }, {}, boss()); list[0].address = EVIL as any;
+  eq("evm request is a normalised deep copy", d.request, { to: ME, gasLimit: 21000n, gasPrice: 1n, authorizationList: [{ address: BOSS, chainId: 1 }], data: "0x", chainId: 1 });
+  eq("evm request is frozen all the way down", [Object.isFrozen(d.request), Object.isFrozen(d.request!.authorizationList![0])], [true, true]); }
+eq("evm request names the chain it was judged for", evm({ to: SHOP, value: 1n }).request, { to: SHOP, value: 1n, chainId: 1 });
+eq("evm request without any chain", evm({ to: SHOP, value: 1n }, { chainId: undefined }).request, { to: SHOP, value: 1n });
+eq("evm a refusal has no request", evm({ to: EVIL, value: 1n }).request, undefined);
+{ const m: any = { owner: ME, spender: SHOP, value: "5", nonce: "0", deadline: "0" }, d = td("Permit", m, undefined, {}, {}, cfg(), true); m.spender = EVIL;
+  eq("712 request is a frozen copy", [d.request!.message.spender, Object.isFrozen(d.request!.message)], [SHOP, true]); eq("712 a refusal has no request", td("Permit", { spender: EVIL, value: "5" }).request, undefined); }
+eq("7702 request", auth({ address: BOSS, chainId: 1, nonce: 4 }).request, { address: BOSS, chainId: 1, nonce: 4 });
+
 // ---------------------------------------------------------------- Solana
 const me = Keypair.generate(), shop = Keypair.generate().publicKey, evil = Keypair.generate().publicKey, mint = Keypair.generate().publicKey;
 const ata = (o: PublicKey) => spl.getAssociatedTokenAddressSync(mint, o);
@@ -306,6 +349,16 @@ t("sol close account to attacker", sol(ser(spl.createCloseAccountInstruction(min
 t("sol close account to self", sol(ser(spl.createCloseAccountInstruction(mine, W, W))), true);
 t("sol burn", sol(ser(spl.createBurnInstruction(mine, mint, W, 900))), false);
 t("sol assign wallet to a program", sol(ser(SystemProgram.assign({ accountPubkey: W, programId: evil }))), false);
+const sRoles = { ...scfg(), spenders: new Set([other.publicKey.toBase58()]), authorities: new Set([evil.toBase58(), spl.TOKEN_PROGRAM_ID.toBase58()]) };
+t("sol assign to an approved program", sol(ser(SystemProgram.assign({ accountPubkey: W, programId: evil })), {}, sRoles), true);
+t("sol assign to a built-in program", sol(ser(SystemProgram.assign({ accountPubkey: W, programId: spl.TOKEN_PROGRAM_ID })), {}, sRoles), false, /is lost/);
+t("sol setAuthority to a payee", sol(ser(spl.createSetAuthorityInstruction(mine, W, spl.AuthorityType.AccountOwner, shop)), {}, sRoles), false, /not in `authorities`/);
+t("sol setAuthority to an authority", sol(ser(spl.createSetAuthorityInstruction(mine, W, spl.AuthorityType.AccountOwner, evil)), {}, sRoles), true);
+t("sol delegate to a spender", sol(ser(spl.createApproveInstruction(mine, other.publicKey, W, 5)), {}, sRoles), true);
+t("sol delegate to a payee who is not a spender", sol(ser(spl.createApproveInstruction(mine, shop, W, 5)), {}, sRoles), false, /delegates/);
+t("sol unknown program, strict off", sol(ser(new TransactionInstruction({ programId: evil, keys: [{ pubkey: W, isSigner: true, isWritable: true }], data: Buffer.from([1]) })), {}, { ...scfg(), strictAllowlist: false }), false, /cannot tell/);
+{ const bytes = Uint8Array.from(Buffer.from(ser(sendTo(shop, 5)), "base64")), d = inspectSolanaTx(bytes, sctx(), scfg()), copy = Uint8Array.from(bytes); bytes.fill(0);
+  equal("sol request is a copy of the judged bytes", Buffer.from(d.request as Uint8Array).equals(Buffer.from(copy)), true); equal("sol a refusal has no request", sol(ser(sendTo(evil, 5))).request, undefined); }
 t("sol durable nonce", sol(ser(SystemProgram.nonceAdvance({ noncePubkey: shop, authorizedPubkey: W }), SystemProgram.transfer({ fromPubkey: W, toPubkey: shop, lamports: 5 }))), false);
 t("sol unknown program", sol(ser(new TransactionInstruction({ programId: evil, keys: [{ pubkey: W, isSigner: true, isWritable: true }], data: Buffer.from([1]) }))), false);
 t("sol priority-fee drain", sol(ser(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10 ** 9 }), SystemProgram.transfer({ fromPubkey: W, toPubkey: shop, lamports: 5 }))), false);
@@ -353,5 +406,4 @@ for (let i = 0; i < 20000; i++) {
 t(`fuzz: 20000 corrupted payloads (${allowed} still valid payments to the shop)`, { allow: bad === 0, reason: `${bad} bad` }, true);
 t("parser rejects trailing bytes", (() => { try { parseSolanaTransaction(Buffer.concat([good, Buffer.from([0])])); return { allow: true, reason: "" }; } catch (e) { return { allow: false, reason: "" }; } })(), false);
 
-console.log(`\n${pass} passed, ${fail} failed`);
-if (fail) process.exit(1);
+finish();

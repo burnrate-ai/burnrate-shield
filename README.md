@@ -3,23 +3,24 @@
 > **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
 
 
-![version](https://img.shields.io/badge/version-0.1.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
+![version](https://img.shields.io/badge/version-0.2.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
 ## Rules (`shield.ts`)
 - **provenance** — block if the action was derived from untrusted data
 - **allowlist** — recipient not on the owner's allowlist
-- **approval-cap** — unlimited / non-allowlisted approve
+- **roles** — three separate lists: `allowlist` (who may be paid), `spenders` (who may be given an allowance, permit or delegate; falls back to `allowlist` when not set) and `authorities` (who may be given control of the wallet; empty by default and never taken from the other two)
+- **approval-cap** — approve that is unlimited or goes to someone who is not a spender
 - **drain** — outflow ≥ a share of the balance (`maxFractionBps`)
 - **velocity** — cumulative outflow ≥ `velocityCapBps` of the balance, counted **per asset** from when the session first saw it
-- **fail-closed** — an unknown action kind, a malformed action or an invalid config is refused; a call nobody could classify (`contract_call`) needs an allowlisted target in strict mode
+- **fail-closed** — an unknown action kind, a malformed action or an invalid config is refused; a call nobody could classify (`contract_call`) needs an allowlisted target in every mode
 - **slippage** — a swap with slippage above `maxSlippageBps`
-- **handover** — `setAuthority`/`assign`, SPL `delegate`, EIP-7702 `set_code`: hands account control to a non-allowlisted party (instruction-level; no balance moves in the tx)
+- **handover** — `setAuthority`/`assign`, ownership and proxy upgrades, EIP-7702 `set_code`: control may go only to `authorities` (no balance moves in such a transaction, so caps never see it)
 - **bridge gate** — a bridge-out to a non-allowlisted recipient (an address allowlist does not cover a bridge)
 - **deferred-exec block** — durable-nonce / deferred execution: a pre-sign guard cannot re-check it later → blocked as a class
 - **dedup (idempotency)** — an exact repeat of a recent payment (same payee + asset + amount) is blocked as a replay (e.g. agent told "payment failed, pay again"). **Guard-owned:** an agent-supplied idempotency key is *not* trusted — the agent is the one being deceived — so the only way an identical repeat passes is an owner-authorized recurring payee (`recurringPayees`). Honest one-off invoices differ in amount and pass. Attack class surfaced by [Clearance](https://github.com/Selliksss/clearance)
-- **strict allowlist** (`strictAllowlist`, **ON by default**) — any payee not allowlisted (and not a recurring payee) is blocked regardless of amount; stops a small lookalike payment that sits under the drain/velocity caps (Clearance **G39**). Set `strictAllowlist: false` for a general wallet that must pay new one-off destinations (it then falls back to the drain/velocity caps)
+- **strict allowlist** (`strictAllowlist`, **ON by default**) — any payee not allowlisted (and not a recurring payee) is blocked regardless of amount; stops a small lookalike payment that sits under the drain/velocity caps (Clearance **G39**). Set `strictAllowlist: false` for a general wallet that must pay new one-off destinations (transfers then fall back to the drain/velocity caps). Calls nobody could decode stay refused: those caps see only the attached value, not the tokens such a call can move. `allowUndecodedCalls: true` lets them through; on Solana that is the same as having no guard
 - **`rollbackPay(state, tx, cfg)`** — the dedup key is recorded only after an action is allowed; if the signed send reverts, call this so the owner's honest retry is not blocked as a phantom duplicate (it undoes only recorded state, never a fabricated or double rollback)
 - **trusted ceiling** (`trustedMaxFractionBps`, **opt-in / off by default**) — a hard cap applied *even to an allowlisted/recurring payee*: no single transfer or bridge may exceed this share of balance. Closes the "a trusted payee can still be over-paid" gap (allowlisting is otherwise all-or-nothing trust). Recommended to enable with a sane threshold for a payments agent
 - **swap cap** (`maxSwapFractionBps`, **opt-in / off by default**) — block a single swap whose input ≥ this share of balance (the swap channel is otherwise gated by slippage only). Recommended to enable so the swap path can't exfil the whole balance at low reported slippage
@@ -33,26 +34,28 @@ if (!d.allow) block(d.reason);
 
 ## Transaction decoders (EVM and Solana)
 
-`inspect()` judges an already classified action. The decoders derive that action from the transaction itself (the serialized bytes on Solana, the request object on EVM: sign exactly the object you inspected), so the agent does not get to describe its own transaction:
+`inspect()` judges an already classified action. The decoders derive that action from the transaction itself (the serialized bytes on Solana, the request object on EVM), so the agent does not get to describe its own transaction:
 
 ```ts
-import { inspectEvmTx, inspectEvmTypedData } from "./evm-adapter.js";
+import { inspectEvmTx, inspectEvmTypedData, inspectEvmAuthorization } from "./evm-adapter.js";
 import { inspectSolanaTx } from "./solana-adapter.js";
 
 inspectEvmTx({ to, value, data, chainId }, { wallet, provenance: "user", nativeBalance, tokenBalances, routers, swapTokens, quoteOut }, cfg, state);
 inspectEvmTypedData(typedData, ctx, cfg, state);          // permits, Permit2, x402 / EIP-3009
-inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccounts, lookupTables }, cfg, state);
+const d = inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccounts, lookupTables }, cfg, state);
+if (d.allow) sign(d.request);                             // a private copy of what was judged; sign this, not your original
+inspectEvmAuthorization({ address, chainId, nonce }, ctx, cfg, state);   // an EIP-7702 authorization signed on its own
 ```
 
 - **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 exact-input swaps (the three standard functions, any path) and V3 single-hop swaps, WETH wrapping (set `wrappedNative`; also needed to pay a V3 swap in ETH), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
 - **Swaps:** the router must be in `routers`, the output token in `swapTokens`, the minimum output within `maxSlippageBps` of your quote, and the input under half the balance unless you set `maxSwapFractionBps` (10001 turns the cap off). Proceeds sent to another address also count as a payment to it. Losses accumulate: the worst case each swap accepts (amount x slippage) is summed per input asset, and swaps stop at 5% of that asset per session (`maxSwapLossBps`).
-- **Routers are not payees:** approving a router requires it on the `allowlist`, but transfers, swap proceeds or leftover ETH sent to a router, Permit2 or a declared token contract are refused anyway.
+- **Routers are only spenders:** put a router in `spenders`. Transfers, swap proceeds or leftover ETH sent to a router, Permit2 or a declared token contract are refused, and so is giving one control of the wallet (EIP-7702, ownership, proxy upgrade), whatever your lists say. A wallet delegated to a Uniswap router can be swept by anyone.
 - **Request fields:** `input` is read as `data`; unknown fields are refused. Give no fee fields, or both a gas limit and a maximum price; a partial fee is refused. Declared fees are limited per transaction (`maxFee`, default 0.05 native) and per session (`maxSessionFee`, default 20% of the native balance). Fees your wallet fills in later are not seen here: cap them in the wallet.
 - **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap per transaction and a fee budget per session. Delegating more than the account holds is refused. Creating a token account for someone else counts as paying them its rent, unless `tokenAccounts` shows it already exists.
-- **Fail-closed:** bytes that do not decode, unknown ERC-20 balances, undeclared NFT collections, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. This applies to the EVM and Solana decoders; the NEAR, Starknet and Aptos adapters follow `inspect()`, where an omitted label counts as the owner. A batch passes only if every action in it passes.
+- **Fail-closed:** bytes that do not decode, unknown ERC-20 balances, undeclared NFT collections, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. A batch passes only if every action in it passes.
 - **Checked on real data:** `npx tsx decoder-mainnet.ts` decodes recent mainnet blocks and compares the result with the Solana node's own parse and with ERC-20 `Transfer` events. On 2026-12-15: 854 Solana transactions and 250 ERC-20 transfers, no unexplained differences (3 more came from tokens whose `transfer()` is inverted; a token missing from `tokenBalances` is refused anyway).
 
-**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH and router multicalls with ETH attached are not supported and are refused. Nearly 9 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` messages are not covered.
+**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH and router multicalls with ETH attached are not supported and are refused. Nearly 9 in 10 of the sampled Solana transactions use a program the decoder does not know; those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` and Solana `signMessage` are not covered: do not expose them to the agent.
 
 - **Calling is separate from paying:** a call the decoder cannot read is refused even when its target is an allowlisted payee, unless you also list the target in `contracts`.
 - **Approvals:** an approval or permit above the wallet's current balance is treated as unlimited. Revokes are recognised only on tokens you declared (`tokenBalances`, `nfts`; `erc20s` in the Starknet adapter).
@@ -61,17 +64,23 @@ inspectSolanaTx(base64Tx, { wallet, provenance: "user", solBalance, tokenAccount
 - **Typed data:** pass `types` too. A known permit must be declared in its standard form, with no undeclared field in the message or domain. A Permit2 witness (the terms of an order) is not decoded, so those signatures are refused unless the spender is in `witnessSpenders`.
 - **Addresses:** hex ignores case and zero padding; base58 (Solana) is compared exactly.
 
-## NEAR adapter
+## NEAR, Starknet and Aptos adapters (experimental)
+
+These three read a **description** of the call, not the bytes that get signed, so build the transaction from the same object. They take `(call, context, cfg, state)`: balances, provenance and bridge or DEX lists go in the context, from sources the agent cannot edit. An omitted provenance is refused.
+
+### NEAR
 
 `near-adapter.ts` maps a NEAR agent's wallet tool-call (`ft_transfer`, native `Transfer`, `AddKey`, bridge calls) into a `ProposedTx`, so the **same rules** gate a NEAR agent:
 
 ```ts
 import { inspectNear } from "./near-adapter.js";
-const d = inspectNear({ method: "ft_transfer", asset: "wrap.near",
-  args: { receiver_id: "alice.near", amount: "20" }, balance: "100" }, cfg, state);
+const d = inspectNear({ method: "ft_transfer", receiverId: "wrap.near", args: { receiver_id: "alice.near", amount: "20" } },
+  { provenance: "user", balances: { NEAR: "100", "wrap.near": "100" } }, cfg, state);
 ```
 
-## Starknet adapter
+A swap is recognised only on a DEX you list in `swapTargets`, and is refused unless your `swapLossBps` callback works out its worst-case loss.
+
+### Starknet
 
 `starknet-adapter.ts` maps an account multicall (`calls[]`) into `ProposedTx`s. It covers:
 - ERC-20 `transfer` / `transfer_from` / `approve`
@@ -83,10 +92,10 @@ The multicall is **atomic**: it passes only if every call passes, and a blocked 
 
 ```ts
 import { inspectStarknet } from "./starknet-adapter.js";
-const d = inspectStarknet({ account, calls, balances: { [usdc]: "1000" }, erc20s: [usdc], provenance: "user" }, cfg, state);
+const d = inspectStarknet(calls, { account, balances: { [usdc]: "1000" }, erc20s: [usdc], provenance: "user" }, cfg, state);
 ```
 
-## Aptos adapter
+### Aptos
 
 `aptos-adapter.ts` maps an entry-function payload into a `ProposedTx`. It covers:
 - `aptos_account::transfer` / `transfer_coins` and `coin::transfer`
@@ -96,7 +105,8 @@ const d = inspectStarknet({ account, calls, balances: { [usdc]: "1000" }, erc20s
 
 ```ts
 import { inspectAptos } from "./aptos-adapter.js";
-const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArguments: [to, "120"], balance: "1000" }, cfg, state);
+const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArguments: [to, "120"] },
+  { balances: { APT: "1000" }, provenance: "user" }, cfg, state);
 ```
 
 ## Price Guard: CoinGecko market sanity for agent swaps on Solana (new, Dec 2026)
@@ -144,10 +154,8 @@ Market data provided by [CoinGecko](https://www.coingecko.com/en/api).
 
 ## Tests
 ```
-npx tsx port-test.ts   # rule checks
-npx tsx fp-test.ts     # no false positives on legitimate actions
-npx tsx near-test.ts   # NEAR adapter: drain / handover / bridge / dedup all gated
-npx tsx chains-test.ts # Starknet + Aptos adapters (20 checks)
+npx tsx core-test.ts   # every core rule on its own
+npx tsx chains-test.ts # NEAR, Starknet and Aptos adapters
 npx tsx price-guard-test.ts # CoinGecko price guard (15 checks)
 npx tsx audit-test.ts  # regressions from the Dec 2026 internal audit
 npx tsx decoder-test.ts # EVM + Solana decoders, incl. 20,000 corrupted payloads
@@ -163,8 +171,10 @@ npm test               # everything with assertions; non-zero exit on failure
 - `provenance`: whether the instruction came from the owner. In `inspect()` itself an **omitted label counts as owner-authored**, and a label written by the agent is worthless. Deriving it is outside this library.
 - `balance`, `slippageBps`, `revoke`, and adapter options: never take these from the agent's tool call.
 
-**Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); any action towards an allowlisted party (one list covers payees, spenders and new authorities); a duplicate with a different amount; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
+**Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); any amount to an allowlisted payee; a duplicate with a different amount; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
 
 An internal audit on 2026-12-15 found 22 bypasses in the core, the adapters and Price Guard; all 22 are fixed and covered by `audit-test.ts`. This is not an external audit.
 
 Two more internal reviews (2026-12-16) covered the decoders: eleven findings, then nine more (routers usable as payees, unread Permit2 witnesses, no session limit on swap losses and fees, and smaller ones). All are fixed and covered by `decoder-test.ts` and `audit-test.ts`.
+
+A fourth review (2026-12-16) found three serious holes, fixed in 0.2.0: an allowlisted router was accepted as the wallet's new code owner (EIP-7702, in the default config); a NEAR swap carried no amount and trusted the agent's slippage; with `strictAllowlist: false` any undecoded call without attached value passed. See [CHANGELOG.md](CHANGELOG.md).

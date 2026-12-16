@@ -1,9 +1,10 @@
 {
   "name": "burnrate-shield",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
-    "test": "tsx chains-test.ts && tsx price-guard-test.ts && tsx audit-test.ts && tsx decoder-test.ts && tsx port-test.ts && tsx near-test.ts"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx decoder-test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.68.0",

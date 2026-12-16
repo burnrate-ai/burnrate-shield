@@ -1,4 +1,4 @@
-// Starknet adapter for Burnrate Shield: maps a Starknet account multicall (the `calls` array an agent
+// EXPERIMENTAL. Starknet adapter for Burnrate Shield: maps a Starknet account multicall (the `calls` array an agent
 // asks its account to execute) into ProposedTx objects, so the SAME chain-agnostic rules gate a Starknet
 // agent. Starknet accounts execute multicalls atomically, so a multicall is allowed only if EVERY
 // value-moving call in it is allowed (one block => the whole multicall is blocked).
@@ -6,7 +6,7 @@
 // Amounts: ERC-20 u256 is passed as two felts (low, high). The caller supplies the current balance of
 // each asset in the same base units (balances map keyed by lower-cased token address).
 
-import { inspect, ShieldConfig, ShieldState, ProposedTx, Decision } from "./shield.js";
+import { inspectAll, UNLABELLED, type ShieldConfig, type ShieldState, type ProposedTx, type Decision } from "./shield.js";
 
 export interface StarknetCall {
   contractAddress: string;   // token / target contract
@@ -14,12 +14,12 @@ export interface StarknetCall {
   calldata: (string | number | bigint)[];
 }
 
-export interface StarknetRequest {
+// What the INTEGRATOR supplies from sources the agent cannot edit.
+export interface StarknetContext {
   account: string;                      // the agent's account address (self-calls = account admin)
-  calls: StarknetCall[];
   balances: Record<string, string>;     // lower-cased token address -> balance (base units)
   erc20s?: string[];                    // tokens the integrator KNOWS are ERC-20: approve(x, 0) is a revoke only on these
-  provenance?: "user" | "untrusted_data" | string;
+  provenance?: string;                  // omitted = untrusted
   bridgeContracts?: string[];           // known bridge contracts (StarkGate etc.)
   tokenSymbols?: Record<string, string>;// optional pretty names for assets
 }
@@ -45,19 +45,19 @@ const BRIDGE_ENTRYPOINTS = new Set(["initiate_withdraw", "initiate_token_withdra
 const SELF_READONLY = new Set(["get_public_key", "getPublicKey", "is_valid_signature", "isValidSignature",
   "supports_interface", "supportsInterface", "get_owner", "get_guardian", "is_valid_outside_execution_nonce"]);
 
-export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
+export function starknetToProposedTxs(calls: StarknetCall[], r: StarknetContext): ProposedTx[] {
   const out: ProposedTx[] = [];
   const bridges = new Set((r.bridgeContracts ?? []).map(lc));
   const acct = lc(r.account);
   const erc20s = new Set((r.erc20s ?? []).map(lc));
   const balances: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.balances ?? {})) balances[lc(k)] = v;
-  for (const c of r.calls) {
+  for (const c of calls) {
     const target = lc(c.contractAddress);
     const ep = c.entrypoint;
     const bal = big(balances[target] ?? "0");
     const asset = r.tokenSymbols?.[target] ?? target;
-    const base = { balance: bal, provenance: r.provenance };
+    const base = { balance: bal, provenance: r.provenance ?? UNLABELLED };
 
     // account self-calls: upgrades and signer/owner changes hand over control of the wallet
     if (target === acct) {
@@ -115,19 +115,6 @@ export function starknetToProposedTxs(r: StarknetRequest): ProposedTx[] {
   return out;
 }
 
-// Inspect a whole multicall. All-or-nothing: returns the first block, otherwise allow.
-// Atomic like the multicall itself: calls are checked against a scratch copy of the session state, and
-// the state is committed only if every call is allowed. A blocked multicall leaves no partial record
-// (otherwise an honest payment inside a blocked multicall would later look like a duplicate).
-export function inspectStarknet(r: StarknetRequest, cfg: ShieldConfig, state?: ShieldState): Decision {
-  const scratch = state ? structuredClone(state) : undefined;
-  let txs: ProposedTx[];
-  try { txs = starknetToProposedTxs(r); }
-  catch (e) { return { allow: false, reason: `starknet multicall could not be decoded (${(e as Error).message}) — refused (fail-closed)` }; }
-  for (const tx of txs) {
-    const d = inspect(tx, cfg, scratch);
-    if (!d.allow) return { allow: false, reason: `starknet multicall blocked: ${d.reason}` };
-  }
-  if (state && scratch) Object.assign(state, scratch);
-  return { allow: true, reason: "within policy" };
-}
+// All-or-nothing, like the multicall itself; a blocked multicall leaves no record.
+export const inspectStarknet = (calls: StarknetCall[], ctx: StarknetContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } =>
+  inspectAll(() => starknetToProposedTxs(calls, ctx), ctx.provenance, cfg, state);

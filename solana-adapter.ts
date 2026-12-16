@@ -3,8 +3,7 @@
 // Programs this file does not understand become a `contract_call` to the program id (refused in strict mode unless
 // the owner allowlisted it). NOTE: allowlisting a Solana program trusts it with the wallet's signature: it can move
 // the wallet's tokens through CPI without any approval. Allowlist programs sparingly.
-import type { Decision, ProposedTx, ShieldConfig, ShieldState } from "./shield.js";
-import { inspectAll } from "./evm-adapter.js";
+import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 
 export interface SolanaContext {
   wallet: string;
@@ -26,6 +25,7 @@ const ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const BUDGET = "ComputeBudget111111111111111111111111111111";
 const MEMO = new Set(["MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"]);
 
+const BUILTIN = new Set([TOKEN, TOKEN22, ATA, BUDGET, ...MEMO]);
 const ATA_RENT = 2_039_280n;                             // rent of a 165-byte token account; Token-2022 accounts can cost more
 
 const WSOL = new Set(["So11111111111111111111111111111111111111112", "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP"]);   // Token, Token-2022
@@ -133,7 +133,7 @@ function priorityFeeOf(t: { instructions: SolInstruction[]; priorityFee?: bigint
 export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext): ProposedTx[] {
   const { signers, instructions, priorityFee } = parseSolanaTransaction(raw, ctx.lookupTables);
   if (!signers.includes(ctx.wallet)) throw new Error("the wallet is not a signer of this transaction");
-  const provenance = ctx.provenance ?? "unlabelled";
+  const provenance = ctx.provenance ?? UNLABELLED;
   const wallet = ctx.wallet, out: ProposedTx[] = [];
   const known = new Map(Object.entries(ctx.tokenAccounts ?? {}));
   // An associated-token-account instruction names the owner, and the program itself rejects a wrong address.
@@ -177,7 +177,11 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     if (p === SYSTEM) {
       switch (Number(uint(d, 0, 4))) {
         case 0: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // CreateAccount
-        case 1: handover("set_authority", base58(d.subarray(4, 36)), "account"); continue;   // Assign
+        case 1: {                                                            // Assign: the program becomes the account's owner
+          const to = base58(d.subarray(4, 36));
+          if (BUILTIN.has(to)) throw new Error("a wallet assigned to a built-in program is lost");
+          handover("set_authority", to, "account"); continue;
+        }
         case 2: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // Transfer
         case 3: {                                                            // CreateAccountWithSeed: base, seed, lamports
           const seed = Number(uint(d, 36, 8)); paySol(acc(0), acc(1), uint(d, 44 + seed, 8)); continue;
@@ -237,9 +241,13 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   return out;
 }
 
-export const inspectSolanaTx = (raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } =>
-  inspectAll(() => solanaToProposedTxs(raw, ctx), ctx.provenance, cfg, state, () => {
-    const t = parseSolanaTransaction(raw, ctx.lookupTables);
+// `request` is a private copy of the bytes that were judged, present only when they are allowed. Sign it.
+export function inspectSolanaTx(raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {
+  const bytes = typeof raw === "string" ? raw : Uint8Array.from(raw);
+  const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => {
+    const t = parseSolanaTransaction(bytes, ctx.lookupTables);
     const amount = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;      // the first signer pays
     return { chain: "solana", amount, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
   });
+  return d.allow ? { ...d, request: bytes } : d;
+}

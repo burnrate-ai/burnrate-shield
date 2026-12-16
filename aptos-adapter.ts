@@ -1,18 +1,21 @@
-// Aptos adapter for Burnrate Shield: maps an Aptos entry-function payload (what an agent asks its
+// EXPERIMENTAL. Aptos adapter for Burnrate Shield: maps an Aptos entry-function payload (what an agent asks its
 // account to sign) into a ProposedTx, so the SAME chain-agnostic rules gate an Aptos agent.
 //
 // Covers: APT / coin transfers (aptos_account, coin), fungible-asset transfers (primary_fungible_store),
 // authentication-key rotation and capability offers (= handing over account control), and known bridges.
 // Amounts are u64 base units (octas for APT). The caller supplies the current balance in the same units.
 
-import { inspect, ShieldConfig, ShieldState, ProposedTx, Decision } from "./shield.js";
+import { addressKey, inspectAll, UNLABELLED, type ShieldConfig, type ShieldState, type ProposedTx, type Decision } from "./shield.js";
 
 export interface AptosPayload {
   function: string;                 // e.g. "0x1::aptos_account::transfer"
   typeArguments?: string[];         // e.g. ["0x1::aptos_coin::AptosCoin"]
   functionArguments: any[];         // positional args
-  balance?: string;                 // balance of the asset being moved (base units)
-  provenance?: "user" | "untrusted_data" | string;
+}
+// What the INTEGRATOR supplies from sources the agent cannot edit.
+export interface AptosContext {
+  provenance?: string;              // omitted = untrusted
+  balances: Record<string, string>; // "APT", coin type or fungible-asset metadata address -> balance (base units)
   bridgeModules?: string[];         // known bridge modules/functions ("0x..::coin_bridge::send_coin_from")
 }
 
@@ -57,21 +60,15 @@ const HANDOVER = new Set([
 ]);
 const DEFAULT_BRIDGES = ["::coin_bridge::send_coin_from", "::oft::send", "::bridge::lock"];
 
-// Single-tx view kept for compatibility: the first mapped action (or null when the call is known-safe).
-export function aptosToProposedTx(p: AptosPayload): ProposedTx | null {
-  return aptosToProposedTxs(p)[0] ?? null;
-}
-
-export function aptosToProposedTxs(p: AptosPayload): ProposedTx[] {
-  const one = mapOne(p);
-  return one === null ? [] : Array.isArray(one) ? one : [one];
-}
-
-function mapOne(p: AptosPayload): ProposedTx | ProposedTx[] | null {
-  const fn = normFn(p.function);
-  const balance = BigInt(p.balance ?? "0");
-  const base = { balance, provenance: p.provenance };
-  const bridges = [...(p.bridgeModules ?? []).map(lc), ...DEFAULT_BRIDGES];
+export function aptosToProposedTxs(p: AptosPayload, ctx: AptosContext): ProposedTx[] {
+  const fn = normFn(p.function), provenance = ctx.provenance ?? UNLABELLED;
+  const none = { balance: 0n, provenance };
+  const coin = lc(p.typeArguments?.[0] ?? "coin");
+  const held = (asset: string) => {
+    for (const [k, v] of Object.entries(ctx.balances ?? {})) if (addressKey(k) === addressKey(asset)) return BigInt(v);
+    throw new Error(`balance of ${asset} is unknown`);
+  };
+  const bridges = [...(ctx.bridgeModules ?? []).map(lc), ...DEFAULT_BRIDGES];
 
   const t = TRANSFERS[fn];
   if (t) {
@@ -79,48 +76,35 @@ function mapOne(p: AptosPayload): ProposedTx | ProposedTx[] | null {
     const amount = BigInt(p.functionArguments[t.amount] ?? 0);
     const asset = t.asset === "apt" ? "APT"
       : t.asset === "fa" ? lc(String(p.functionArguments[0] ?? "fa"))
-      : lc(p.typeArguments?.[0] ?? "coin");
-    return { kind: "erc20_transfer", to, asset, amount, ...base };
+      : coin;
+    return [{ kind: "erc20_transfer", to, asset, amount, balance: held(asset), provenance }];
   }
   const b = BATCH[fn];
   if (b) {
     const tos = [p.functionArguments[b.to]].flat(), amts = [p.functionArguments[b.amount]].flat();
     if (tos.length !== amts.length || tos.length === 0) throw new Error("batch transfer: recipients/amounts mismatch");
-    const asset = b.asset === "apt" ? "APT" : b.asset === "fa" ? lc(String(p.functionArguments[0] ?? "fa")) : lc(p.typeArguments?.[0] ?? "coin");
-    return tos.map((to, i) => ({ kind: "erc20_transfer" as const, to: lc(String(to)), asset, amount: BigInt(amts[i] ?? 0), ...base }));
+    const asset = b.asset === "apt" ? "APT" : b.asset === "fa" ? lc(String(p.functionArguments[0] ?? "fa")) : coin;
+    return tos.map((to, i) => ({ kind: "erc20_transfer" as const, to: lc(String(to)), asset, amount: BigInt(amts[i] ?? 0), balance: held(asset), provenance }));
   }
-  if (SAFE_ACCOUNT_FNS.has(fn)) return null;   // revoking a capability only reduces exposure
+  if (SAFE_ACCOUNT_FNS.has(fn)) return [];   // revoking a capability only reduces exposure
   // AUDIT-A3: every other 0x1::account::* entry point changes who controls the account (new rotation variants
   // keep being added upstream) — default-deny the module instead of enumerating names.
   if (HANDOVER.has(fn) || fn.startsWith("0x1::account::")) {
     const i = HANDOVER_TO[fn] ?? 0;
     const to = lc(String(p.functionArguments[i] ?? p.functionArguments[0] ?? "new-authority"));
-    return { kind: "set_authority", to, asset: "account", amount: 0n, ...base };
+    return [{ kind: "set_authority", to, asset: "account", amount: 0n, ...none }];
   }
   if (bridges.some(b => fn.includes(b))) {
     // bridge send: first address-like arg is the recipient, first numeric arg the amount (best effort)
     const to = String(p.functionArguments.find(a => typeof a === "string" && a.startsWith("0x")) ?? "remote");
     const amt = p.functionArguments.find(a => /^\d+$/.test(String(a)));
-    return { kind: "bridge", to, asset: lc(p.typeArguments?.[0] ?? "coin"), amount: BigInt(amt ?? 0), ...base };
+    return [{ kind: "bridge", to, asset: coin, amount: BigInt(amt ?? 0), ...none }];
   }
   // AUDIT-A0: an unrecognised entry function is an unclassified call, not "not a value-moving call". Target =
   // "<address>::<module>", so an owner can allowlist a specific module they use.
   const parts = fn.split("::");
-  return { kind: "contract_call", to: parts.slice(0, 2).join("::") || fn, asset: lc(p.typeArguments?.[0] ?? "APT"), amount: 0n, ...base };
+  return [{ kind: "contract_call", to: parts.slice(0, 2).join("::") || fn, asset: "APT", amount: 0n, ...none }];
 }
 
-// A transaction is atomic: it passes only if every mapped action passes, and a blocked one records nothing.
-export function inspectAptos(p: AptosPayload, cfg: ShieldConfig, state?: ShieldState): Decision {
-  let txs: ProposedTx[];
-  try { txs = aptosToProposedTxs(p); }
-  catch (e) { return { allow: false, reason: `aptos payload could not be decoded (${(e as Error).message}) — refused (fail-closed)` }; }
-  if (txs.length === 0) return { allow: true, reason: "known-safe call (capability revocation)" };
-  const scratch = state ? structuredClone(state) : undefined;
-  let last: Decision = { allow: true, reason: "within policy" };
-  for (const tx of txs) {
-    last = inspect(tx, cfg, scratch);
-    if (!last.allow) return last;
-  }
-  if (state && scratch) Object.assign(state, scratch);
-  return last;
-}
+export const inspectAptos = (p: AptosPayload, ctx: AptosContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[] } =>
+  inspectAll(() => aptosToProposedTxs(p, ctx), ctx.provenance, cfg, state);
