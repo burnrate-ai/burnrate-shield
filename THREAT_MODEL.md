@@ -1,0 +1,59 @@
+# Threat model
+
+## Who attacks
+
+Someone who controls what the agent **reads** (a web page, an email, a token name, a tool result) and through it what the agent **asks the wallet to sign**. We assume the agent can be fully talked over: it will propose any transaction, describe it falsely, and repeat it as often as asked.
+
+The attacker does not control the process that runs the Shield, its config, or the data the integrator feeds it. If they do, the Shield is worth nothing.
+
+## What the Shield promises
+
+With the default config, an allowed request does not
+
+- pay anyone outside `allowlist` (or `recurringPayees`),
+- give an allowance, permit or delegate to anyone outside `spenders` (or `allowlist` if you do not set it),
+- give control of the wallet to anyone outside `authorities`,
+- swap into a token outside `swapTokens`, or accept more loss than the limits,
+- send half of an asset's balance or more in one payment, or more than the whole balance in one session, even to a listed payee (an NFT is one unit, so shares do not apply to it).
+
+What cannot be decoded with certainty is refused.
+
+## What the integrator must supply
+
+Every field must come from a source the agent cannot write to. Leaving one out refuses the action; the last column names the test that shows it.
+
+| Field | Where to get it | If it is missing | If it is wrong | Test |
+|---|---|---|---|---|
+| `wallet` | your key store | refused | checks run for the wrong account | `evm wallet that is not an address`, `sol wallet does not sign` |
+| `provenance` | your own code: did the owner type this? | refused by decoders and adapters (**not** by `inspect()`, which takes an omitted label as the owner's) | an injected instruction passes as the owner's; the other rules still apply | `evm omitted provenance is untrusted`, `sol omitted provenance` |
+| `nativeBalance`, `solBalance` | your RPC node | refused | share limits use the wrong base | `more than the balance` |
+| `tokenBalances` | your RPC node | token refused | share limits use the wrong base | `evm token of unknown balance` |
+| `tokenAccounts` (Solana) | your RPC node | source account refused; creating the payee's account counts as a payment | a payee is misread | `sol token from an unknown account` |
+| `lookupTables` (Solana) | your RPC node | refused | a payee is misread | `sol table not resolved` |
+| `nfts` | your own list | collection refused | an approval of token 0 can look like a revoke | `evm approve(attacker, 0) on an NFT grants token 0` |
+| `routers`, `swapTokens` | the owner | swap refused | swaps go through an unknown contract | `evm swap on an unlisted router`, `evm swap with no swapTokens configured` |
+| `quoteOut` | a price source other than the router | swap refused | losses look smaller than they are | `evm no usable quote` |
+| `chainId` | your config | request of any chain accepted | refused | `evm wrong chain` |
+| `state` | keep one per session | **no refusal:** duplicates, velocity, session totals, swap losses and fees are not tracked | limits reset | `first payment` / `same payment again` |
+
+Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and `guardSolana` do this for you and refuse every signing method they do not know.
+
+## What the Shield does not protect from
+
+- A stolen key, or a signer the agent can reach without the Shield.
+- A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet.
+- Slow loss within the limits over many sessions. Nothing is remembered once you drop `state`.
+- A wrong amount to the right payee, below the limits.
+- A bad deal at a fair price: the Shield compares a swap with your quote, not with your interests.
+- Fees your wallet fills in after the check (the viem wrapper sees them; a bare `inspectEvmTx` does not).
+- What a Permit2 witness (an order's terms) says, if you list its spender in `witnessSpenders`.
+- Readable messages you approve in `allowMessage`.
+- The NEAR, Starknet and Aptos adapters read a description of the call, not the bytes. They are experimental.
+
+## Not supported, therefore refused
+
+Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH, router multicalls with ETH attached, V2 exact-output and fee-on-transfer functions, smart-contract creation, opaque hashes, durable nonces, any typed data other than ERC-2612, DAI and Permit2 permits and EIP-3009.
+
+## How it is checked
+
+Offline tests, mutation testing over every decision in the code, replayed mainnet transactions. All of it is written by the authors of the Shield. There has been no external audit.

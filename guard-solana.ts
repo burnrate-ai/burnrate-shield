@@ -1,0 +1,46 @@
+// Wraps an ed25519 signer so that EVERY Solana signature goes through Burnrate Shield or is refused. Works on serialized
+// transactions (legacy and v0), so it needs no particular client library:
+//   web3.js: VersionedTransaction.deserialize(await guarded.signTransaction(tx.serialize()))
+import { newState, type ShieldConfig, type ShieldState } from "./shield.js";
+import { inspectSolanaTx, parseSolanaTransaction, type SolanaContext } from "./solana-adapter.js";
+import { readable, refuse, ShieldRefusal } from "./refusal.js";
+
+export interface SolanaGuardOptions {
+  // Raw ed25519 over the given bytes, e.g. m => nacl.sign.detached(m, secretKey). Keep it out of the agent's reach.
+  signBytes: (message: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+  context: (method: string) => SolanaContext | Promise<SolanaContext>;   // called for every signature; never from the agent
+  config: ShieldConfig;
+  state?: ShieldState;
+  allowMessage?: (text: string) => boolean;     // omitted = refused
+}
+
+export function guardSolana(address: string, opts: SolanaGuardOptions) {
+  const state = opts.state ?? newState(0n);
+  const judge = async (raws: (string | Uint8Array)[], method: string) => {
+    const ctx = await opts.context(method);
+    if (ctx.wallet !== address) refuse("the context is for another wallet");
+    const scratch = structuredClone(state);
+    const ok = raws.map(raw => {
+      const d = inspectSolanaTx(raw, ctx, opts.config, scratch);
+      if (!d.allow) throw new ShieldRefusal(d);
+      const bytes = typeof d.request === "string" ? Uint8Array.from(Buffer.from(d.request, "base64")) : d.request!;
+      const p = parseSolanaTransaction(bytes, ctx.lookupTables);
+      if (p.version === "1") refuse("signing version 1 transactions is not supported");
+      return { bytes, at: p.sigStart + 64 * p.signers.indexOf(address), message: p.message };
+    });
+    Object.assign(state, scratch);                // all of them, or none
+    return ok;
+  };
+  const sign = async (x: { bytes: Uint8Array; at: number; message: number }) => { x.bytes.set(await opts.signBytes(x.bytes.slice(x.message)), x.at); return x.bytes; };
+  return Object.freeze({
+    address,
+    async signTransaction(raw: string | Uint8Array): Promise<Uint8Array> { return sign((await judge([raw], "signTransaction"))[0]); },
+    async signAllTransactions(raws: (string | Uint8Array)[]): Promise<Uint8Array[]> { const out = []; for (const x of await judge([...raws], "signAllTransactions")) out.push(await sign(x)); return out; },
+    async signMessage(message: string | Uint8Array): Promise<Uint8Array> {
+      let text: unknown = message;
+      try { if (typeof message !== "string") text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(message); } catch { text = undefined; }
+      if (!readable(text) || opts.allowMessage?.(text) !== true) refuse("this message is not one the owner allows");
+      return opts.signBytes(new TextEncoder().encode(text as string));
+    },
+  });
+}

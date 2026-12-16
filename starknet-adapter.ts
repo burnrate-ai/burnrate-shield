@@ -29,7 +29,7 @@ export interface StarknetContext {
 // upgrade()/change_owner() on it went through ungated. Non-numeric labels fall back to lower-case.
 export function normFelt(v: unknown): string {
   const raw = String(v ?? "").trim();
-  try { if (raw !== "" && /^(0x[0-9a-fA-F]+|\d+)$/.test(raw)) return "0x" + BigInt(raw).toString(16); } catch { /* label */ }
+  try { if (/^(0x[0-9a-fA-F]+|\d+)$/.test(raw)) return "0x" + BigInt(raw).toString(16); } catch { /* label */ }
   return raw.toLowerCase();
 }
 const lc = (s: unknown) => normFelt(s);

@@ -1,0 +1,26 @@
+[
+  {
+    "file": "evm-adapter.ts",
+    "op": "> to >=",
+    "code": "prices.reduce((a, b) => a > b ? a : b)",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "evm-adapter.ts",
+    "op": ">= to >",
+    "code": "minOut >= quote! ? 0",
+    "why": "At equality the formula gives 0 as well."
+  },
+  {
+    "file": "shield.ts",
+    "op": "> to >=",
+    "code": "const larger =",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "solana-adapter.ts",
+    "op": "< to <=",
+    "code": "n < 1_400_000n ? n : 1_400_000n",
+    "why": "The two values are equal when the branch differs."
+  }
+]

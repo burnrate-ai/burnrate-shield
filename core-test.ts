@@ -108,16 +108,44 @@ check("negative slippage earns no budget", (() => { const s = newState(0n); swap
 
 // ---- transfers: each kind, each rule on its own
 for (const kind of ["eth_transfer", "erc20_transfer", "spl_transfer"] as const) check(`${kind} to a stranger, strict`, go({ kind, to: NEW }), false, /not on the allowlist/);
-check("a listed payee may receive the whole balance", go({ amount: 100n }), true);
+check("the whole balance, ceiling turned off", go({ amount: 100n }, cfg({ trustedMaxFractionBps: 10001 }), newState(0n)), true);
 check("more than the balance", go({ amount: 101n }), false, /exceeds balance/);
 check("ceiling applies to a listed payee", go({ amount: 50n }, cfg({ trustedMaxFractionBps: 5000 })), false, /trusted ceiling/);
 check("under the ceiling", go({ amount: 49n }, cfg({ trustedMaxFractionBps: 5000 })), true);
 check("recurring payee passes the strict list", go({ to: PAYROLL }, cfg({ recurringPayees: new Set([PAYROLL]) })), true);
 check("drain cap alone, no state", go({ to: NEW, amount: 50n }, open()), false, /drain blocked: 50.0%/);
 check("under the drain cap, no state", go({ to: NEW, amount: 49n }, open()), true);
-check("drain cap does not bind a listed payee", go({ amount: 90n }, open()), true);
-check("drain cap binds a recurring payee", go({ to: PAYROLL, amount: 50n }, cfg({ recurringPayees: new Set([PAYROLL]) })), false, /drain blocked/);
+check("drain cap does not bind a listed payee", go({ amount: 40n }, open({ maxFractionBps: 1000 })), true);
+check("drain cap binds a recurring payee", go({ to: PAYROLL, amount: 40n }, cfg({ maxFractionBps: 4000, recurringPayees: new Set([PAYROLL]) })), false, /drain blocked/);
 check("a transfer of nothing from an empty wallet", go({ to: NEW, amount: 0n, balance: 0n }, open()), true);
+
+// ---- amount limits for payees the owner trusts
+for (const kind of ["eth_transfer", "bridge"] as const) {
+  check(`${kind}: half the balance by default`, go({ kind, amount: 50n }), false, /trusted ceiling of 50.0%/); check(`${kind}: just under it`, go({ kind, amount: 49n }), true);
+  const s = newState(0n), one = (amount: bigint, balance = 100n, asset = "ETH") => go({ kind, amount, balance, asset }, cfg(), s);
+  for (const n of [40n, 35n, 25n]) check(`${kind}: ${n} more in the session`, one(n), true);
+  check(`${kind}: more than the whole balance in one session`, one(1n), false, /more than the whole balance/); equal(`${kind}: a refusal is not charged`, s.paid!.get("eth")!.used, 100n);
+  check(`${kind}: a top-up raises the session total`, one(1n, 200n), true); check(`${kind}: another asset has its own total`, one(40n, 100n, "USDC"), true);
+  const lim = cfg({ limits: { eth: { perTx: 60n, perSession: 80n } } }), l = newState(0n);
+  check(`${kind}: absolute limit replaces the default share`, go({ kind, amount: 60n }, lim, l), true); check(`${kind}: over the absolute limit`, go({ kind, amount: 61n }, lim), false, /limit of 60 per transaction/);
+  check(`${kind}: over the session limit`, go({ kind, amount: 21n }, lim, l), false, /limit of 80 of ETH per session/); check(`${kind}: session limit used up exactly`, go({ kind, amount: 20n }, lim, l), true);
+  check(`${kind}: an asset without its own limit keeps the default`, go({ kind, asset: "USDC", amount: 50n }, lim), false, /trusted ceiling/);
+  check(`${kind}: absolute limit and an explicit ceiling both apply`, go({ kind, amount: 30n }, { ...lim, trustedMaxFractionBps: 3000 }), false, /ceiling of 30.0%/);
+}
+check("limit named by a differently written address", go({ asset: "0xabc", amount: 5n }, cfg({ limits: { "0x0ABC": { perTx: 4n, perSession: 9n } } })), false, /per transaction/);
+check("limit binds an unlisted payee too", go({ to: NEW, amount: 5n }, open({ limits: { ETH: { perTx: 4n, perSession: 9n } } })), false, /per transaction/);
+check("the default ceiling is for trusted payees, others have their own cap", go({ to: NEW, amount: 60n }, open({ maxFractionBps: 7000 })), true);
+check("an explicit ceiling binds everyone", go({ to: NEW, amount: 60n }, open({ maxFractionBps: 7000, trustedMaxFractionBps: 6000 })), false, /trusted ceiling/);
+check("an NFT is indivisible", go({ asset: "nft:0xd4:7", amount: 1n, balance: 1n }), true);
+for (const v of [undefined, { perTx: 1n }, { perTx: 1, perSession: 2n }, { perSession: 1n }]) check("malformed limit", go({}, cfg({ limits: { ETH: v as any } })), false, /limits.ETH needs/);
+{ const s = newState(0n), p = tx({ amount: 40n }); inspect(p, cfg(), s); go({ amount: 1n }, cfg(), s); rollbackPay(s, p, cfg()); equal("rollback returns the session total", s.paid!.get("eth")!.used, 1n); rollbackPay(s, p, cfg()); equal("once", s.paid!.get("eth")!.used, 1n); }
+{ const s = newState(0n); go({ to: NEW, amount: 40n }, open(), s); check("a payment stopped by a later rule", go({ to: NEW, amount: 20n }, open(), s), false, /velocity/); equal("is not charged", s.paid!.get("eth")!.used, 40n); }
+
+check("a ceiling of 100% still stops the whole balance", go({ amount: 100n }, cfg({ trustedMaxFractionBps: 10000 })), false, /ceiling of 100.0%/);
+{ const s = newState(0n), k = cfg({ trustedMaxFractionBps: 10000 }); go({ amount: 99n }, k, s); check("and the session total", go({ amount: 2n }, k, s), false, /whole balance/); }
+check("a ceiling of zero lets a transfer of nothing through", go({ amount: 0n }, cfg({ trustedMaxFractionBps: 0 })), true);
+check("the spender note is not added to a payment", go({}), true, /^within policy$/);
+check("an undecoded call without value is not a payment", go({ kind: "contract_call", to: NEW, amount: 0n }, cfg({ allowUndecodedCalls: true })), true);
 
 // ---- velocity
 { const s = newState(0n), pay = (amount: bigint, asset = "ETH") => go({ to: NEW, amount, asset }, open(), s);
@@ -164,6 +192,6 @@ check("a state without per-asset ledgers gets them", go({ to: NEW }, open(), { .
   check("fee within 20%", all([], { fee: fee(20n) }), true); check("fee over 20%", all([], { fee: fee(21n) }), false, /fee budget/);
   check("fee over the owner's budget", all([], { fee: fee(6n, 5n) }), false, /fee budget/);
   const s = newState(0n); all([], { state: s, fee: fee(15n) }); check("fees add up", all([], { state: s, fee: fee(6n) }), false, /fee budget/); equal("a refused fee is not recorded", s.fees!.get("c")!.used, 15n);
-  check("no fee", all([], { fee: fee(0n, 0n) }), true); }
+  { const n = newState(0n); check("no fee", all([], { state: n, fee: fee(0n, 0n) }), true); equal("leaves no record", n.fees, undefined); } }
 
 finish();

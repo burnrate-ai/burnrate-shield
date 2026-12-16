@@ -125,6 +125,9 @@ assert("near: FunctionCall without a method name", near({ method: "FunctionCall"
 assert("near: unknown call", near({ method: "do_thing", receiverId: "evil.near" }), false, /cannot tell/);
 assert("near: unknown call, strict off", near({ method: "do_thing", receiverId: "evil.near" }, {}, { strictAllowlist: false }), false, /cannot tell/);
 assert("near: unknown call to a listed contract", near({ method: "do_thing", receiverId: "app.near" }), true);
+assert("near: without a deposit the NEAR balance does not matter", near({ method: "do_thing", receiverId: "app.near" }, { balances: {} }), true);
+assert("near: 1 yoctoNEAR on an NFT transfer", near(nft("nft_transfer", "alice.near", { deposit: "1" })), true);
+assert("near: an argument called method_name does not rename the call", near(ft("attacker.near", "20", { args: { receiver_id: "attacker.near", amount: "20", method_name: "do_thing" } })), false, /payee attacker.near/);
 assert("near: its deposit is limited by the balance", near({ method: "do_thing", receiverId: "app.near", deposit: "101" }), false, /exceeds balance/);
 assert("near: call without a target", near({ method: "do_thing" }), false, /unknown:do_thing/);
 assert("near: undecodable amount", near(ft("alice.near", "1e3")), false, /could not decode/);
@@ -139,7 +142,7 @@ assert("starknet: the high half of a u256 counts", st("0xc3", "transfer", ["0xb2
 assert("starknet: token whose balance is not listed", st("0xc4", "transfer", ["0xb2", 5, 0]), false, /exceeds balance/);
 equal("starknet: asset name", st("0xc3", "transfer", ["0xb2", 5, 0]).actions[0].asset, "USDC");
 assert("starknet: transfer to a bridge", st("0xc3", "transfer", ["0xb1", 5, 0]), false, /bridge exfil/);
-for (const ep of ["initiate_withdraw", "withdraw_to_l1"]) { assert(`starknet: ${ep} to a stranger`, st("0x99", ep, ["0xe6", 5, 0]), false, /bridge exfil to non-allowlisted recipient 0xe6/); assert(`starknet: ${ep} to a payee`, st("0x99", ep, ["0xb2", 5, 0]), true); }
+for (const ep of ["initiate_withdraw", "withdraw_to_l1"]) { assert(`starknet: ${ep} to a stranger`, st("0x99", ep, ["0xe6", 5, 0]), false, /bridge exfil to non-allowlisted recipient 0xe6/); assert(`starknet: ${ep} to a payee`, st("0x99", ep, ["0xb2", 5, 0], {}, { limits: { "0x99": { perTx: 5n, perSession: 5n } } }), true); }
 equal("starknet: initiate_token_withdraw names the token first", st("0x99", "initiate_token_withdraw", ["0xc3", "0xe6", 7, 0]).actions.map(a => [a.kind, a.to, a.amount]), [["bridge", "0xe6", 7n]]);
 equal("starknet: any call on a bridge contract", st("0xb1", "anything", ["0xe6", 7, 0]).actions.map(a => [a.kind, a.to, a.amount]), [["bridge", "0xe6", 7n]]);
 for (const ep of ["upgrade", "replace_class"]) { assert(`starknet: ${ep}`, st("0xa11ce", ep, ["0xe6"]), false, /set_code hands/); assert(`starknet: ${ep}, approved class`, st("0xa11ce", ep, ["0xa0"]), true); assert(`starknet: ${ep} elsewhere is an ordinary call`, st("0x99", ep, ["0xa0"]), false, /cannot tell/); }
@@ -163,7 +166,7 @@ for (const [fn, i] of [["account::rotate_authentication_key", 3], ["account::rot
   assert(`aptos: ${fn} to a stranger`, a1(`0x1::${fn}`, args("0xe6")), false, /set_authority hands.*0xe6/);
   assert(`aptos: ${fn} to an authority`, a1(`0x1::${fn}`, args("0xa0")), true); }
 for (const fn of ["revoke_rotation_capability", "revoke_signer_capability", "revoke_any_rotation_capability", "revoke_any_signer_capability"]) assert(`aptos: ${fn}`, a1(`0x1::account::${fn}`, ["0xe6"]), true);
-for (const fn of ["0x9::coin_bridge::send_coin_from", "0x9::oft::send", "0x9::bridge::lock", "0x7::mine::go"]) { assert(`aptos: ${fn} to a stranger`, a1(fn, ["0xe6", "5"], undefined, { bridgeModules: ["0x7::mine"] }), false, /bridge exfil to non-allowlisted recipient 0xe6/); assert(`aptos: ${fn} to a payee`, a1(fn, ["5", "0xb2"], undefined, { bridgeModules: ["0x7::mine"] }), true); }
+for (const fn of ["0x9::coin_bridge::send_coin_from", "0x9::oft::send", "0x9::bridge::lock", "0x7::mine::go"]) { assert(`aptos: ${fn} to a stranger`, a1(fn, ["0xe6", "5"], undefined, { bridgeModules: ["0x7::mine"] }), false, /bridge exfil to non-allowlisted recipient 0xe6/); assert(`aptos: ${fn} to a payee`, a1(fn, ["5", "0xb2"], undefined, { bridgeModules: ["0x7::mine"] }, { limits: { coin: { perTx: 5n, perSession: 5n } } }), true); }
 assert("aptos: unknown module", a1("0xbad::drain::all", []), false, /call to non-allowlisted target 0xbad::drain/);
 assert("aptos: unknown module, strict off", a1("0xbad::drain::all", [], undefined, {}, { strictAllowlist: false }), false, /cannot tell/);
 assert("aptos: listed module", a1("0xdex::router::swap", ["1"]), true);

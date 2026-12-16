@@ -11,9 +11,12 @@ Breaking changes:
 - A call nobody could decode needs an allowlisted target also with `strictAllowlist: false`. `allowUndecodedCalls: true` restores the old behaviour.
 - NEAR, Starknet and Aptos adapters take `(call, context, cfg, state)`. Balances and provenance moved out of the call object; an omitted provenance is refused; NEAR has no built-in DEX list, and a swap needs the owner's `swapLossBps`.
 - A gas limit of zero with a price is refused. Lists in the config that are not a `Set` are refused instead of throwing.
+- A payment or bridge of half the balance or more is refused even for a listed payee, and so is more than the whole balance of an asset in one session. `trustedMaxFractionBps: 10001` turns this off; `limits` sets absolute amounts.
 
 Added:
 
+- `guardAccount` (viem) and `guardSolana`: wallet wrappers through which no signature passes unjudged.
+- The package can be built and installed (`npm pack`); Node 20 or later.
 - Decisions carry `request`, a private copy of what was judged. Sign it instead of the original object.
 - `inspectEvmAuthorization` for EIP-7702 authorizations signed on their own.
 

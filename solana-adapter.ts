@@ -65,10 +65,13 @@ export function parseSolanaTransaction(raw: string | Uint8Array, tables: Record<
   if (typeof raw === "string" && !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw new Error("transaction is not base64");
   const r = new Reader(typeof raw === "string" ? new Uint8Array(Buffer.from(raw, "base64")) : raw);
   if (r.b[0] === 0x81) return parseV1(r);               // legacy/v0 start with the signature count, never 129
-  r.take(64 * r.len());
+  const sigs = r.len(), sigStart = r.o;
+  r.take(64 * sigs);
+  const message = r.o;
   let v0 = false;
   if (r.b[r.o] & 0x80) { if ((r.u8() & 0x7f) !== 0) throw new Error("unsupported transaction version"); v0 = true; }
   const signers = r.u8(); r.u8(); r.u8();
+  if (signers !== sigs) throw new Error("the signature count does not match the message");
   const keys: string[] = [];
   for (let n = r.len(); n > 0; n--) keys.push(r.key());
   if (signers > keys.length) throw new Error("bad message header");
@@ -91,7 +94,7 @@ export function parseSolanaTransaction(raw: string | Uint8Array, tables: Record<
   if (r.o !== r.b.length) throw new Error("trailing bytes after the message");
   const at = (i: number) => { if (i >= keys.length) throw new Error("account index out of range"); return keys[i]; };
   return {
-    version: v0 ? "0" : "legacy", priorityFee: undefined as bigint | undefined,
+    version: v0 ? "0" : "legacy", sigStart, message, priorityFee: undefined as bigint | undefined,
     signers: keys.slice(0, signers),
     instructions: ixs.map((x): SolInstruction => ({ programId: at(x.p), accounts: [...x.a].map(at), data: x.d })),
   };
@@ -116,7 +119,7 @@ function parseV1(r: Reader) {
   const instructions = heads.map((h): SolInstruction => ({ programId: at(h.p), accounts: [...r.take(h.a)].map(at), data: r.take(h.d) }));
   r.take(64 * signers);
   if (r.o !== r.b.length) throw new Error("trailing bytes after the message");
-  return { version: "1", priorityFee, signers: keys.slice(0, signers), instructions };
+  return { version: "1", sigStart: -1, message: -1, priorityFee, signers: keys.slice(0, signers), instructions };
 }
 
 // Without an explicit limit the runtime grants at most 200,000 compute units per instruction, 1.4M in total.

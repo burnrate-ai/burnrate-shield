@@ -1,14 +1,12 @@
 // Asserting regression suite for the audit fixes (exit 1 on any failure). Run: npx tsx audit-test.ts
 import { inspect, newState, rollbackPay, ShieldConfig } from "./shield.js";
+import { check, finish } from "./test-util.js";
 import { inspectNear } from "./near-adapter.js";
 import { inspectStarknet, normFelt } from "./starknet-adapter.js";
 import { inspectAptos } from "./aptos-adapter.js";
 import { priceGuard, coingecko, MINTS } from "./price-guard.js";
 
-let pass = 0, fail = 0;
-const t = (name: string, got: boolean, want: boolean, why = "") => {
-  if (got === want) { pass++; console.log(`ok   ${name}`); } else { fail++; console.log(`FAIL ${name} (got ${got ? "ALLOW" : "BLOCK"}) ${why}`); }
-};
+const t = (name: string, got: boolean, want: boolean, why = "") => check(name, { allow: got, reason: why }, want);
 const strict = (): ShieldConfig => ({ allowlist: new Set(["0xvendor", "0xowner", "0xrouter"]), maxFractionBps: 5000 });
 const perm = (): ShieldConfig => ({ ...strict(), strictAllowlist: false });
 const ATK = "0xattacker";
@@ -163,6 +161,5 @@ t("price-guard: explicitly renounced authorities still allowed", g.allow, true, 
 g = await priceGuard({ inputMint: MINTS.SOL, outputMint: MEME, inAmount: 1, outAmount: 699 }, { failOpen: true }, mk({ symbol: "MEME" }));
 t("price-guard: failOpen opt-in keeps the old behaviour", g.allow, true, g.reason);
 
-console.log(`\n${pass} passed, ${fail} failed`);
-if (fail) process.exit(1);
+finish();
 })();

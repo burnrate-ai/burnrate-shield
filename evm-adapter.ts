@@ -405,8 +405,7 @@ export function evmTypedDataToProposedTxs(td: EvmTypedData, ctx: EvmContext): Pr
   if (/Witness/.test(td.primaryType) && !(ctx.witnessSpenders ?? []).some(x => addr(x, "witness spender") === addr(m.spender, "spender"))) {
     throw new Refuse("the Permit2 witness (an order's terms) is not decoded; list the spender in witnessSpenders to accept it");
   }
-  const layout = checkedLayout(td);
-  if (!layout) return [{ kind: "sign_hash", to: String(contract ?? "unknown"), asset: "signature", amount: 0n, balance: 0n, provenance }];
+  const layout = checkedLayout(td);                                       // null = unknown structure, see the last line
   switch (td.primaryType) {
     case "Permit":
       if (layout === DAI_PERMIT) {                                        // DAI: all or nothing

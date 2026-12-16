@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": false, "outDir": "dist", "declaration": true },
+  "include": [],
+  "files": ["index.ts", "near-adapter.ts", "starknet-adapter.ts", "aptos-adapter.ts"]
+}

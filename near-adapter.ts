@@ -64,10 +64,9 @@ export function nearToProposedTx(c: NearCall, ctx: NearContext): ProposedTx {
   // access-key grant = handing control of the account (NEAR's authority handover)
   if (c.method === "AddKey" || c.method === "add_key" || c.method === "add_full_access_key") {
     const perm = c.args?.permission ?? c.args?.access_key?.permission;
-    const fullAccess = !perm || perm === "FullAccess";
     const to = String(c.args?.public_key ?? c.receiverId ?? "new-key");
     // Any new key signs for the account without the guard. A function-call key is judged by its contract.
-    return { kind: "set_authority", to: fullAccess ? to : String(perm?.receiver_id ?? to), asset: "NEAR", ...none };
+    return { kind: "set_authority", to: String(perm?.receiver_id ?? to), asset: "NEAR", ...none };
   }
 
   // AUDIT-N1: DeleteAccount sends the WHOLE remaining balance to beneficiary_id and destroys the account.

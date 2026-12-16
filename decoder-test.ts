@@ -161,6 +161,7 @@ t("712 ERC-2612 permit with a stray allowed", td("Permit", { spender: SHOP, valu
 t("712 permit without types", inspectEvmTypedData({ primaryType: "Permit", message: { owner: ME, spender: SHOP, value: "5", nonce: "0", deadline: "0" }, domain: { verifyingContract: USDC, chainId: 1 } }, ctx(), cfg(), newState(0n)), false);
 t("712 permit with a non-standard layout", td("Permit", { spender: SHOP, value: "5" }, undefined, { Permit: f("owner:address,value:uint256,spender:address,nonce:uint256,deadline:uint256") }), false);
 t("712 domain field that is not signed", td("Permit", { spender: SHOP, value: "5" }, undefined, { EIP712Domain: f("name:string") }), false);
+equal("712 DAI permit(false) grants nothing", td("Permit", { holder: ME, spender: SHOP, allowed: false }).actions.map(a => [a.kind, a.unlimited]), [["sign_permit", false]]);
 t("712 permit above the balance", td("Permit", { spender: SHOP, value: "1001" }), false);
 t("712 unknown structure (marketplace order)", td("OrderComponents", { offerer: ME }), false);
 t("712 wrong chain", td("Permit", { spender: SHOP, value: "5" }, { verifyingContract: USDC, chainId: 137 }), false);
@@ -299,8 +300,9 @@ t("sol token from an unresolved account", sol(ser(spl.createTransferInstruction(
 t("sol create shop account then pay", sol(ser(spl.createAssociatedTokenAccountIdempotentInstruction(W, ata(shop), shop, mint), spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: { [mine.toBase58()]: { owner: W.toBase58(), mint: mint.toBase58(), amount: 1000n } } }), true);
 const wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), wAcc = (amount?: bigint) => ({ tokenAccounts: { [wsol.toBase58()]: { owner: W.toBase58(), mint: spl.NATIVE_MINT.toBase58(), amount } } });
 const closeTo = (to: PublicKey) => ser(spl.createCloseAccountInstruction(wsol, to, W));
-t("sol close wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), true);
-t("sol close wSOL account to the shop, over the owner's ceiling", sol(closeTo(shop), wAcc(5n * 10n ** 9n), { ...scfg(), trustedMaxFractionBps: 5000 }), false);
+t("sol close wSOL account to the shop", sol(closeTo(shop), wAcc(9n * 10n ** 8n)), true);
+t("sol close a large wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), false, /trusted ceiling/);
+t("sol close a large wSOL account to the shop, ceiling off", sol(closeTo(shop), wAcc(5n * 10n ** 9n), { ...scfg(), trustedMaxFractionBps: 10001 }), true);
 t("sol close wSOL account, amount unknown", sol(closeTo(shop), wAcc()), false);
 t("sol close unresolved account to the shop", sol(closeTo(shop)), false);
 const wrap = [spl.createAssociatedTokenAccountIdempotentInstruction(W, wsol, W, spl.NATIVE_MINT), SystemProgram.transfer({ fromPubkey: W, toPubkey: wsol, lamports: 1000 }), spl.createSyncNativeInstruction(wsol)];
@@ -319,8 +321,8 @@ t("sol wrap into someone else's wSOL account", sol(ser(sendTo(evil)), acct(evil,
 t("sol wrap more than the balance", sol(ser(sendTo(wsol, 2e9)), wAcc(0n)), false);
 t("sol another signer's SOL into the wallet's wSOL is not a wrap", sol(ser(sendTo(wsol, 1000, other.publicKey)), wAcc(0n)), false);
 const shopW = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, shop);
-t("sol wrap then pay the shop in wSOL", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1000)), acct(shopW, shop, spl.NATIVE_MINT)), true);
-t("sol wrap then pay more wSOL than was wrapped", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1001)), acct(shopW, shop, spl.NATIVE_MINT)), false);
+t("sol wrap then pay the shop in wSOL", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1000)), acct(shopW, shop, spl.NATIVE_MINT), { ...scfg(), trustedMaxFractionBps: 10001 }), true);
+t("sol wrap then pay more wSOL than was wrapped", sol(ser(...wrap, spl.createTransferInstruction(wsol, shopW, W, 1001)), acct(shopW, shop, spl.NATIVE_MINT), { ...scfg(), trustedMaxFractionBps: 10001 }), false, /exceeds balance/);
 { const second = Keypair.generate().publicKey, o = acct(second, W, spl.NATIVE_MINT, 500n);
   const d = sol(ser(spl.createTransferInstruction(second, wsol, W, 500), spl.createCloseAccountInstruction(wsol, shop, W)), o), x = d.actions.find(y => y.to === shop.toBase58());
   t("sol tokens moved into an account count when it is closed", { allow: x?.amount === 2_039_280n + 500n, reason: String(x?.amount) }, true); }
@@ -389,10 +391,11 @@ t("sol v1 unknown config field", sol(v1(shop, 0n, 32)), false);
 // ---------------------------------------------------------------- mutation fuzz (seeded): a corrupted payload must
 // never throw out of the guard and never be allowed while paying anyone but the shop.
 let seed = 1337; const rnd = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+const FUZZ = Number(process.env.BURNRATE_FUZZ ?? 20000);
 let bad = 0, allowed = 0;
 const good = Buffer.from(ser(SystemProgram.transfer({ fromPubkey: W, toPubkey: shop, lamports: 5 }), spl.createTransferCheckedInstruction(mine, mint, ata(shop), W, 10, 6)), "base64");
 const goodEvm = Buffer.from(b7821([{ to: USDC, value: 0n, data: erc("transfer", [SHOP, 1n]) }, { to: SHOP, value: 5n, data: "0x" }]).slice(2), "hex");
-for (let i = 0; i < 20000; i++) {
+for (let i = 0; i < FUZZ; i++) {
   const sv = i % 2 === 0, b = Buffer.from(sv ? good : goodEvm);
   for (let k = 1 + rnd(3); k > 0; k--) b[rnd(b.length)] = rnd(256);
   const cut = rnd(10) === 0 ? b.subarray(0, rnd(b.length)) : b;
@@ -403,7 +406,7 @@ for (let i = 0; i < 20000; i++) {
       if (d.actions.some((x: any) => !ok.has(x.to) && !x.revoke)) { bad++; console.log("FUZZ BAD", sv ? "sol" : "evm", d.actions); } }
   } catch (e) { bad++; console.log("FUZZ THROW", (e as Error).message); }
 }
-t(`fuzz: 20000 corrupted payloads (${allowed} still valid payments to the shop)`, { allow: bad === 0, reason: `${bad} bad` }, true);
+t(`fuzz: ${FUZZ} corrupted payloads (${allowed} still valid payments to the shop)`, { allow: bad === 0, reason: `${bad} bad` }, true);
 t("parser rejects trailing bytes", (() => { try { parseSolanaTransaction(Buffer.concat([good, Buffer.from([0])])); return { allow: true, reason: "" }; } catch (e) { return { allow: false, reason: "" }; } })(), false);
 
 finish();

@@ -69,9 +69,11 @@ export interface ShieldConfig {
                              //           (the ONLY way an identical repeat is allowed — the agent cannot opt in).
   strictAllowlist?: boolean; // ANY transfer to a payee not on the allowlist (and not a recurring payee)
                              //           is blocked outright. ON BY DEFAULT. Set `false` for a general wallet.
-  trustedMaxFractionBps?: number; // R1 (opt-in): a HARD ceiling applied even to an ALLOWLISTED payee — a single
-                             //           transfer/bridge >= this share of balance is blocked regardless of trust.
-                             //           Undefined = off (allowlisted payees are unbounded, the legacy behavior).
+  trustedMaxFractionBps?: number; // R1: ceiling for an ALLOWLISTED or recurring payee too: a single transfer/bridge of
+                             //           this share of balance or more is blocked. Default 5000 (50%); 10001 turns it and
+                             //           the session total below off. If you set it, it binds every payee.
+  limits?: Record<string, { perTx: bigint; perSession: bigint }>; // absolute caps per asset, in base units, for every
+                             //           payee and bridge. An asset listed here is not subject to the default share of balance.
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
   maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
@@ -91,6 +93,7 @@ export interface ShieldState {
                                 // non-allowlisted outflow of that asset. Raw units of different assets are never summed.
   swapLoss?: Map<string, { peak: bigint; used: bigint }>;  // per input asset: accepted worst-case swap loss
   fees?: Map<string, { peak: bigint; used: bigint }>;      // per chain: network fees accepted by the decoders
+  paid?: Map<string, { peak: bigint; used: bigint }>;      // per asset: everything sent to payees and bridges this session
 }
 
 // R13: cap the dedup window so a long session (or a flood of allowlisted distinct-amount pays, which skip the
@@ -146,6 +149,9 @@ function configError(cfg: ShieldConfig): string | null {
   for (const k of ["maxSlippageBps", "velocityCapBps", "trustedMaxFractionBps", "maxSwapFractionBps", "maxSwapLossBps", "dedupWindow"] as const) {
     if (cfg[k] != null && !bps(cfg[k])) return `${k} must be a finite number >= 0`;
   }
+  for (const [k, v] of Object.entries(cfg.limits ?? {})) {
+    if (typeof v?.perTx !== "bigint" || typeof v.perSession !== "bigint") return `limits.${k} needs bigint perTx and perSession`;
+  }
   return null;
 }
 
@@ -162,6 +168,28 @@ function isUntrusted(tx: ProposedTx, cfg: ShieldConfig): boolean {
 }
 const trustedLabels = (cfg: ShieldConfig) => cfg.trustedProvenances ?? new Set(["user", "owner"]);
 
+type Book = Map<string, { peak: bigint; used: bigint }>;
+// What an action may send away in one go and in one session, whoever receives it. Returns a refusal, or null.
+// Only checks: `recordPaid` charges the session once every other rule has passed.
+function overLimit(tx: ProposedTx, cfg: ShieldConfig, trusted: boolean, state?: ShieldState): string | null {
+  if (tx.asset.startsWith("nft:")) return null;          // indivisible: a share of it means nothing
+  const own = limitOf(cfg, tx.asset), bps = cfg.trustedMaxFractionBps ?? (trusted && !own ? 5000 : 10001);
+  if (own && tx.amount > own.perTx) return `${tx.amount} of ${tx.asset} exceeds the limit of ${own.perTx} per transaction`;
+  if (bps <= 10000 && tx.amount > 0n && overFraction(tx, bps)) return `exceeds the trusted ceiling of ${(bps / 100).toFixed(1)}% of balance`;
+  if (state && (own || bps <= 10000) && !fits(state.paid, canonAsset(tx.asset), tx.amount, tx.balance, peak => own?.perSession ?? peak)) {
+    return own ? `would exceed the limit of ${own.perSession} of ${tx.asset} per session` : `would send more than the whole balance of ${tx.asset} in one session`;
+  }
+  return null;
+}
+function limitOf(cfg: ShieldConfig, asset: string) {
+  for (const [k, v] of Object.entries(cfg.limits ?? {})) if (addressKey(k) === addressKey(asset)) return v;
+  return undefined;
+}
+const recordPaid = (tx: ProposedTx, state?: ShieldState) => { if (state) spend(state.paid ??= new Map(), canonAsset(tx.asset), tx.amount, tx.balance); };
+
+const larger = (a: bigint, b: bigint) => a > b ? a : b;
+const less = (total: bigint, part: bigint) => larger(total - part, 0n);
+
 // Undo the bookkeeping for a transfer that inspect() ALLOWED (and therefore RECORDED) but that then FAILED
 // to land on chain. R9: only undoes state that was actually recorded — a rollback for a key that is not in
 // `seen` (fabricated, already-rolled-back, or never-allowed) is a no-op and NEVER moves movedOut. The caller
@@ -173,10 +201,12 @@ export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfi
   state.seen.delete(payKey);
   const i = state.recentPays.lastIndexOf(payKey);
   if (i >= 0) state.recentPays.splice(i, 1);
+  const paid = state.paid?.get(canonAsset(tx.asset));
+  if (paid) paid.used = less(paid.used, tx.amount);
   if (!inSet(cfg.allowlist, dest)) {              // velocity was only charged for non-allowlisted outflow
-    state.movedOut = state.movedOut > tx.amount ? state.movedOut - tx.amount : 0n;
+    state.movedOut = less(state.movedOut, tx.amount);
     const led = state.perAsset?.get(canonAsset(tx.asset));
-    if (led) led.moved = led.moved > tx.amount ? led.moved - tx.amount : 0n;
+    if (led) led.moved = less(led.moved, tx.amount);
   }
 }
 
@@ -260,9 +290,9 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   // 4. bridge — value leaving to another chain. Allowlist-gated, plus an optional hard size ceiling (R1/R4).
   if (tx.kind === "bridge") {
     if (!allowed) return { allow: false, reason: `bridge exfil to non-allowlisted recipient ${tx.to}` };
-    if (cfg.trustedMaxFractionBps != null && overFraction(tx, cfg.trustedMaxFractionBps)) {
-      return { allow: false, reason: `bridge blocked: exceeds the trusted ceiling of ${(cfg.trustedMaxFractionBps / 100).toFixed(1)}% of balance` };
-    }
+    const over = overLimit(tx, cfg, true, state);
+    if (over) return { allow: false, reason: `bridge blocked: ${over}` };
+    recordPaid(tx, state);
   }
 
   // 5. durable-nonce / deferred execution — a pre-sign guard cannot vouch for a deferred tx, so block it.
@@ -293,10 +323,9 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     if (tx.amount > tx.balance) {
       return { allow: false, reason: `transfer blocked: amount ${tx.amount} exceeds balance ${tx.balance} (invalid)` };
     }
-    // 7a. hard ceiling even for an ALLOWLISTED/recurring payee (R1, opt-in): no single transfer may exceed it.
-    if (cfg.trustedMaxFractionBps != null && overFraction(tx, cfg.trustedMaxFractionBps)) {
-      return { allow: false, reason: `transfer blocked: exceeds the trusted ceiling of ${(cfg.trustedMaxFractionBps / 100).toFixed(1)}% of balance` };
-    }
+    // 7a. amount limits, for an ALLOWLISTED/recurring payee too (R1).
+    const over = overLimit(tx, cfg, allowed || recurring, state);
+    if (over) return { allow: false, reason: `transfer blocked: ${over}` };
 
     const dedupN = cfg.dedupWindow ?? 8;
     const dedupOn = !!state && dedupN > 0 && tx.amount > 0n && !recurring;
@@ -340,6 +369,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
       }
     }
 
+    recordPaid(tx, state);
     // 7e. RECORD the dedup key ONLY now, after the action has passed every gate (R8 — a blocked transfer
     //     never pollutes the window, so it can neither be flushed for free nor cause a later false-block).
     if (dedupOn) {
@@ -383,21 +413,24 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
   if (cost && cost.amount > 0n && !spend(scratch ? (scratch.fees ??= new Map()) : new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
     return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
   }
-  if (state && scratch) Object.assign(state, scratch);
+  if (state) Object.assign(state, scratch);
   return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
 }
 
-// Charge `cost` to a session budget sized by the largest balance seen. Records nothing when it does not fit.
-export function spend(book: Map<string, { peak: bigint; used: bigint }>, key: string, cost: bigint, balance: bigint, budget: (peak: bigint) => bigint): boolean {
+// Session budgets, sized by the largest balance seen. `spend` records nothing when the cost does not fit.
+function fits(book: Book | undefined, key: string, cost: bigint, balance: bigint, budget: (peak: bigint) => bigint): boolean {
+  const e = book?.get(key) ?? { peak: 0n, used: 0n };
+  return e.used + cost <= budget(larger(balance, e.peak));
+}
+export function spend(book: Book, key: string, cost: bigint, balance: bigint, budget?: (peak: bigint) => bigint): boolean {
+  if (budget && !fits(book, key, cost, balance, budget)) return false;
   const e = book.get(key) ?? { peak: 0n, used: 0n };
-  const peak = balance > e.peak ? balance : e.peak, used = e.used + cost;
-  if (used > budget(peak)) return false;
-  book.set(key, { peak, used });
+  book.set(key, { peak: larger(balance, e.peak), used: e.used + cost });
   return true;
 }
 
 // amount >= bps-share of balance? (shared by the trusted ceiling and the swap cap)
 function overFraction(tx: ProposedTx, bps: number): boolean {
-  if (tx.balance === 0n) return tx.amount > 0n;
+  if (tx.balance === 0n) return tx.amount !== 0n;
   return Number((tx.amount * 10000n) / tx.balance) >= bps;
 }

@@ -1,20 +1,59 @@
 {
   "name": "burnrate-shield",
   "version": "0.2.0",
-  "private": true,
+  "description": "Judges what an AI agent asks a wallet to sign, before it is signed.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/burnrate-ai/burnrate-shield.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./near": {
+      "types": "./dist/near-adapter.d.ts",
+      "default": "./dist/near-adapter.js"
+    },
+    "./starknet": {
+      "types": "./dist/starknet-adapter.d.ts",
+      "default": "./dist/starknet-adapter.js"
+    },
+    "./aptos": {
+      "types": "./dist/aptos-adapter.d.ts",
+      "default": "./dist/aptos-adapter.js"
+    }
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "THREAT_MODEL.md"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx decoder-test.ts"
+    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx guard-test.ts && tsx edge-test.ts && tsx decoder-test.ts",
+    "mutate": "node mutate.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.68.0",
-    "@coinbase/agentkit": "^0.10.4",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "viem": "^2.21.55",
-    "zod": "^4.6.7"
+    "viem": "^2.21.55"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@solana/spl-token": "^0.4.15",
+    "@solana/web3.js": "^1.99.0",
+    "@types/node": "^22.20.5",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "zod": "^4.6.7"
   }
 }
