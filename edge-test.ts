@@ -237,6 +237,9 @@ equal("sol nonce authorize", brief(sol([SystemProgram.nonceAuthorize({ noncePubk
 // associated accounts
 const freshMint = Keypair.generate().publicKey, ata = (o: PublicKey, payer = W) => spl.createAssociatedTokenAccountInstruction(payer, spl.getAssociatedTokenAddressSync(freshMint, o), o, freshMint), ATA = spl.ASSOCIATED_TOKEN_PROGRAM_ID;
 equal("sol account created for someone else", brief(sol([ata(shopK)])), [["spl_transfer", sh, "SOL", RENT]]);
+{ const a22 = (o: PublicKey) => spl.createAssociatedTokenAccountInstruction(W, spl.getAssociatedTokenAddressSync(freshMint, o, false, spl.TOKEN_2022_PROGRAM_ID), o, freshMint, spl.TOKEN_2022_PROGRAM_ID);
+  equal("sol Token-2022 accounts may cost more", brief(sol([a22(shopK)])), [["spl_transfer", sh, "SOL", 2_700_000n]]);
+  equal("sol closing one returns more", sol([spl.createCloseAccountInstruction(mine, shopK, W, [], spl.TOKEN_2022_PROGRAM_ID)])[0].amount, 2_700_000n); }
 equal("sol old form without data", brief(sol([raw(ATA, [W, theirs, shopK, freshMint], [])], { tokenAccounts: {} })), [["spl_transfer", sh, "SOL", RENT]]);
 equal("sol own account", sol([ata(W)]).length, 0);
 equal("sol account another signer pays for", sol([ata(shopK, evil)]).length, 0);

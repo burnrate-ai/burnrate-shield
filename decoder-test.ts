@@ -1,6 +1,6 @@
 // Decoder tests: raw EVM calldata / typed data / serialized Solana transactions -> decision.
 // Payloads are built with viem, @solana/web3.js and @solana/spl-token, not by the decoders under test.
-// Exception: the v1 (SIMD-0385) payload is assembled by hand below; decoder-mainnet.ts checks v1 on real transactions.
+// Exception: the v1 (SIMD-0385) payload is assembled by hand below; corpus-test.ts replays real ones.
 import { encodeAbiParameters, encodeFunctionData, erc20Abi, erc721Abi, parseAbi, parseAbiParameters, maxUint256 } from "viem";
 import { AddressLookupTableAccount, ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";

@@ -1,0 +1,16 @@
+{
+  "name": "burnrate-fork",
+  "private": true,
+  "type": "module",
+  "description": "A local chain with real mainnet contracts, for fork-test.ts. Kept apart so that users of the package do not download it.",
+  "optionalDependencies": {
+    "@foundry-rs/anvil-darwin-amd64": "1.7.1",
+    "@foundry-rs/anvil-darwin-arm64": "1.7.1",
+    "@foundry-rs/anvil-linux-amd64": "1.7.1",
+    "@foundry-rs/anvil-linux-arm64": "1.7.1",
+    "@foundry-rs/anvil-win32-amd64": "1.7.1"
+  },
+  "dependencies": {
+    "burnrate-shield": "file:.."
+  }
+}

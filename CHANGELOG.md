@@ -17,6 +17,7 @@ Added:
 
 - `guardAccount` (viem) and `guardSolana`: wallet wrappers through which no signature passes unjudged.
 - The package can be built and installed (`npm pack`); Node 20 or later.
+- `corpus-test.ts` and `fork/`: decoded actions checked against real effects. They found that rent of Token-2022 accounts was understated; it is now an upper bound.
 - Decisions carry `request`, a private copy of what was judged. Sign it instead of the original object.
 - `inspectEvmAuthorization` for EIP-7702 authorizations signed on their own.
 

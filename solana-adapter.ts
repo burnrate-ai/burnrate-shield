@@ -26,7 +26,8 @@ const BUDGET = "ComputeBudget111111111111111111111111111111";
 const MEMO = new Set(["MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"]);
 
 const BUILTIN = new Set([TOKEN, TOKEN22, ATA, BUDGET, ...MEMO]);
-const ATA_RENT = 2_039_280n;                             // rent of a 165-byte token account; Token-2022 accounts can cost more
+// Rent of a token account, as an upper bound. The rate fell in 2026, but accounts opened earlier still hold the old amount.
+const RENT = 2_039_280n, RENT22 = 2_700_000n;            // 165 bytes; Token-2022 adds extensions (the largest set an ATA gets is 259 bytes)
 
 const WSOL = new Set(["So11111111111111111111111111111111111111112", "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP"]);   // Token, Token-2022
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -171,7 +172,7 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     if (p === ATA) {
       if (d.length === 0 || d[0] <= 1) {                // the new account's owner can close it and keep the rent
         const owner = acc(2);
-        if (acc(0) === wallet && owner !== wallet && !ctx.tokenAccounts?.[acc(1)]) rent.set(owner, (rent.get(owner) ?? 0n) + ATA_RENT);
+        if (acc(0) === wallet && owner !== wallet && !ctx.tokenAccounts?.[acc(1)]) rent.set(owner, (rent.get(owner) ?? 0n) + (ix.accounts[5] === TOKEN22 ? RENT22 : RENT));
         continue;
       }
       throw new Error("unsupported associated-token instruction");
@@ -225,7 +226,7 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
           if (acc(1) === wallet) continue;
           const s = known.get(acc(0));
           if (!s || (WSOL.has(s.mint) && s.amount == null)) throw new Error(`token account ${acc(0)} was not resolved`);
-          const lamports = ATA_RENT + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
+          const lamports = (p === TOKEN22 ? RENT22 : RENT) + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
           if (ownerOf(acc(1)) === wallet) { credit(acc(1), lamports); continue; }    // into another account of the wallet
           out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: lamports, ...sol, balance: ctx.solBalance + lamports });
           continue;

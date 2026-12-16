@@ -44,6 +44,8 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 - A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet.
 - Slow loss within the limits over many sessions. Nothing is remembered once you drop `state`.
 - A wrong amount to the right payee, below the limits.
+- Tokens that charge a fee on transfer. A router checks the minimum output before the token takes its fee, so you receive less than the limit suggests. Keep such tokens out of `swapTokens`.
+- Solana rent is counted as an upper bound, so a small payment that opens an account may look larger than it is.
 - A bad deal at a fair price: the Shield compares a swap with your quote, not with your interests.
 - Fees your wallet fills in after the check (the viem wrapper sees them; a bare `inspectEvmTx` does not).
 - What a Permit2 witness (an order's terms) says, if you list its spender in `witnessSpenders`.
@@ -56,4 +58,4 @@ Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps
 
 ## How it is checked
 
-Offline tests, mutation testing over every decision in the code, replayed mainnet transactions. All of it is written by the authors of the Shield. There has been no external audit.
+Offline tests, mutation testing over every decision in the code, real mainnet transactions compared with their effects, and random requests executed on a local chain. All of it is written by the authors of the Shield. There has been no external audit.
