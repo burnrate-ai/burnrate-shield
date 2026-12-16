@@ -22,5 +22,47 @@
     "op": "< to <=",
     "code": "n < 1_400_000n ? n : 1_400_000n",
     "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "simulated.ts",
+    "op": "> to >=",
+    "code": "a.amount > 0n && a.kind",
+    "why": "Subtracting zero changes nothing."
+  },
+  {
+    "file": "simulated.ts",
+    "op": ">= to >",
+    "code": "got >= quote ? 0",
+    "why": "At equality the formula gives 0 as well."
+  },
+  {
+    "file": "simulated.ts",
+    "op": "> to >=",
+    "code": "if (gap > 0n)",
+    "why": "Adding zero changes nothing."
+  },
+  {
+    "file": "simulated.ts",
+    "op": "< to <=",
+    "code": "gap < opened ? gap",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "universal-router.ts",
+    "op": "> to >=",
+    "code": "h.min > most ? h.min",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "universal-router.ts",
+    "op": "> to >=",
+    "code": "give(r, \"native\", m > x.min",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "universal-router.ts",
+    "op": "> to >=",
+    "code": "add(got, a, m > x.min",
+    "why": "The two values are equal when the branch differs."
   }
 ]

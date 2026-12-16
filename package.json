@@ -41,7 +41,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx guard-test.ts && tsx edge-test.ts && tsx decoder-test.ts && tsx corpus-test.ts",
+    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx guard-test.ts && tsx universal-test.ts && tsx simulated-test.ts && tsx edge-test.ts && tsx decoder-test.ts && tsx corpus-test.ts",
     "test:fork": "npm ci --prefix fork && tsx fork/fork-test.ts",
     "mutate": "node mutate.mjs"
   },

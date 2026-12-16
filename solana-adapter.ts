@@ -245,13 +245,14 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   return out;
 }
 
+export function solanaFee(raw: string | Uint8Array, ctx: SolanaContext) {
+  const t = parseSolanaTransaction(raw, ctx.lookupTables);
+  const amount = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;      // the first signer pays
+  return { chain: "solana", amount, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
+}
 // `request` is a private copy of the bytes that were judged, present only when they are allowed. Sign it.
 export function inspectSolanaTx(raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {
   const bytes = typeof raw === "string" ? raw : Uint8Array.from(raw);
-  const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => {
-    const t = parseSolanaTransaction(bytes, ctx.lookupTables);
-    const amount = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;      // the first signer pays
-    return { chain: "solana", amount, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
-  });
+  const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => solanaFee(bytes, ctx));
   return d.allow ? { ...d, request: bytes } : d;
 }

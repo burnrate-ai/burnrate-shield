@@ -16,7 +16,7 @@ export const solanaContext = (r: SolRecord): SolanaContext => ({
   lookupTables: Object.fromEntries(Object.entries(r.tables).map(([k, v]) => { const a: string[] = []; for (const [i, x] of Object.entries(v)) a[Number(i)] = x; return [k, a]; })),
   tokenAccounts: Object.fromEntries(Object.entries(r.tpre).map(([i, [owner, mint, amount]]) => [r.keys[Number(i)], { owner, mint, amount: BigInt(amount) }])),
 });
-export const ROUTERS = ["0x7a250d5630b4cf539739df2c5dacb4c659f2488d", "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", "0xe592427a0aece92de3edee1f18e0157c05861564"];
+export const ROUTERS = ["0x7a250d5630b4cf539739df2c5dacb4c659f2488d", "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", "0xe592427a0aece92de3edee1f18e0157c05861564", "0x66a9893cc07d91d95644aedd05d03f95e1dba8af"];
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
 export const WETH: Record<string, string> = { ethereum: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", base: "0x4200000000000000000000000000000000000006" };
 const HUGE = 10n ** 40n;

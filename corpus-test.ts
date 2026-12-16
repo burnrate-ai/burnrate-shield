@@ -9,7 +9,9 @@ import { gunzipSync } from "node:zlib";
 import { decodeFunctionData, parseAbi } from "viem";
 import { solanaToProposedTxs } from "./solana-adapter.js";
 import { evmToProposedTxs } from "./evm-adapter.js";
-import type { ProposedTx } from "./shield.js";
+import { newState, type ProposedTx } from "./shield.js";
+import { inspectSolanaSimulated } from "./simulated.js";
+import { EXECUTE, readUniversalRouter } from "./universal-router.js";
 import { evmContext, ROUTERS, solanaContext, TOPICS, WETH, type EvmRecord, type SolRecord } from "./corpus-lib.js";
 
 const load = (f: string) => JSON.parse(gunzipSync(readFileSync(new URL("./corpus/" + f, import.meta.url))).toString());
@@ -44,6 +46,13 @@ function solana(r: SolRecord): { actions: ProposedTx[]; gaps: string[] } {
   return { actions, gaps };
 }
 
+// What the chain reports afterwards stands in for a simulation: is there enough to judge the transaction by its effects?
+function fromEffects(r: SolRecord, actions: ProposedTx[]): boolean {
+  const programs = actions.filter(a => a.kind === "contract_call").map(a => a.to), off = { maxFractionBps: 10001, trustedMaxFractionBps: 10001, maxSwapFractionBps: 10001 };
+  const after = { solBalance: BigInt(r.post[0]), tokenAccounts: Object.fromEntries(Object.entries(r.tpost).map(([i, [owner, mint, amount]]) => [r.keys[Number(i)], { owner, mint, amount: BigInt(amount) }])) };
+  return !/could not decode/.test(inspectSolanaSimulated(r.raw, after, { ...solanaContext(r), maxSessionFeeLamports: 1n << 62n }, { allowlist: new Set(programs), ...off }, newState(0n)).reason);
+}
+
 const SWAPS = parseAbi(["function swapExactTokensForTokens(uint256 amountIn, uint256 min, address[] path, address to, uint256 deadline)", "function swapExactETHForTokens(uint256 min, address[] path, address to, uint256 deadline)",
   "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 limit) p)", "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 limit) p)"]);
 function evm(r: EvmRecord, chain: string): { actions: ProposedTx[]; gaps: string[] } {
@@ -63,26 +72,27 @@ function evm(r: EvmRecord, chain: string): { actions: ProposedTx[]; gaps: string
   }
   // Fee-charging tokens send part of the amount elsewhere, so the wallet's total loss is what must not exceed the total named.
   for (const [token, n] of lost) if (n > named("erc20_transfer", token) + named("swap", token)) gaps.push(`${n} of ${token} left the wallet, ${named("erc20_transfer", token) + named("swap", token)} named`);
-  if (actions.length === 1 && actions[0].kind === "swap" && ROUTERS.includes(r.to!)) try {
+  const paidOut = (out: string, min: bigint) => { if ((got.get(out.toLowerCase()) ?? 0n) < min && !FEE_TOKEN_SWAPS.has(r.id)) gaps.push(`the swap paid ${got.get(out.toLowerCase()) ?? 0n} of ${out}, at least ${min} expected`); bump(totals, "swaps whose payout was checked"); };
+  if (EXECUTE.has(r.data.slice(0, 10)) && ROUTERS.includes(r.to!)) { const u = readUniversalRouter(r.data as `0x${string}`, BigInt(r.value), r.from, r.to!, WETH[chain]); if (u.tokenOut !== "native") paidOut(u.tokenOut, u.minOut); }
+  else if (actions.length === 1 && actions[0].kind === "swap" && ROUTERS.includes(r.to!)) try {
     const { args: [a, b, c] } = decodeFunctionData({ abi: SWAPS, data: r.data as `0x${string}` }) as any;
     const [out, min] = typeof a === "object" ? [a.tokenOut, a.amountOutMinimum] : Array.isArray(b) ? [b.at(-1), a] : [c.at(-1), b];
-    if ((got.get(out.toLowerCase()) ?? 0n) < min && !FEE_TOKEN_SWAPS.has(r.id)) gaps.push(`the swap paid ${got.get(out.toLowerCase()) ?? 0n} of ${out}, at least ${min} expected`);
-    bump(totals, "swaps whose payout was checked");
+    paidOut(out, min);
   } catch { /* paid out in ETH or inside a multicall: no token event to compare */ }
   return { actions, gaps };
 }
 
 for (const file of readdirSync(new URL("./corpus/", import.meta.url)).filter(f => f.endsWith(".json.gz")).sort()) {
   const { chain, records, selection } = load(file), family = chain === "solana" ? "solana" : "evm";
-  let read = 0, refused = 0, unknown = 0;
+  let read = 0, refused = 0, unknown = 0, simulated = 0;
   for (const r of records) {
     let d; try { d = family === "solana" ? solana(r) : evm(r, chain); } catch (e) { refused++; bump(why, (e as Error).message.replace(/0x[0-9a-f]{8,}|[1-9A-HJ-NP-Za-km-z]{32,}/gi, "<id>").replace(/\d{4,}/g, "N")); continue; }
-    if (d.actions.some(a => a.kind === "contract_call" || a.to.startsWith("self-call:"))) { unknown++; continue; }
+    if (d.actions.some(a => a.kind === "contract_call" || a.to.startsWith("self-call:"))) { unknown++; if (family === "solana" && fromEffects(r, d.actions)) simulated++; continue; }
     read++; for (const k of new Set(d.actions.map(a => a.kind))) bump(kinds[family], k); if (!d.actions.length) bump(kinds[family], "moves nothing");
     if (d.gaps.length) { undisclosed++; console.log(`UNDISCLOSED ${chain} ${r.id}\n   decoded: ${d.actions.map(a => `${a.kind} -> ${a.to}: ${a.amount} ${a.asset}`).join("; ")}\n   chain:   ${d.gaps.join("; ")}`); }
   }
   bump(totals, family, read);
-  console.log(`${file.padEnd(28)} ${records.length} transactions (${selection}): ${read} read completely = ${(100 * read / records.length).toFixed(1)}%, ${unknown} with an unknown call, ${refused} refused`);
+  console.log(`${file.padEnd(28)} ${records.length} transactions (${selection}): ${read} read completely = ${(100 * read / records.length).toFixed(1)}%, ${unknown} with an unknown call, ${refused} refused${simulated ? `; with a simulation and those programs listed, ${simulated} more can be judged = ${(100 * (read + simulated) / records.length).toFixed(1)}%` : ""}`);
 }
 for (const [f, k] of Object.entries(kinds)) console.log(`${f}: ${totals[f] ?? 0} read completely; ${Object.entries(k).sort((a, b) => b[1] - a[1]).map(([x, n]) => `${x} ${n}`).join(", ")}`);
 console.log(`swaps whose payout was checked: ${totals["swaps whose payout was checked"] ?? 0}`);

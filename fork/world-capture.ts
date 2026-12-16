@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { createPublicClient, encodeAbiParameters, encodeFunctionData, erc20Abi, http, keccak256, parseAbi, parseAbiParameters, type Hex } from "viem";
 import { ABI, ACCOUNT_7702, BOSS, DAI, EVIL, NFT, NFT_ID, P2ABI, PEPE, PERMIT2, rpc, SHOP, startAnvil, TOKENS, USDC, V2_ROUTER, V3_ROUTER, V3_ROUTER02, WALLET, WETH } from "./world.js";
+import { ALL, ETH, execute, HERE, ME, settleAll, single, sweep, takeAll, UNIVERSAL, unwrap, v2, v3, v4, wrap } from "./universal.js";
 
 const source = process.env.ETH_RPC ?? "https://ethereum-rpc.publicnode.com";
 const block = Number(await rpc(source, "eth_blockNumber")) - 3;
@@ -56,6 +57,13 @@ for (const to of [WALLET, EVIL]) {
     await act(WALLET, { to: V3_ROUTER, value: word(value), data: enc("function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 l) p)", [p]) }, "v3 router");
   }
 }
+// Universal Router, paid through Permit2
+for (const t of Object.keys(TOKENS)) { await act(WALLET, { to: PERMIT2, data: encodeFunctionData({ abi: P2ABI, functionName: "allowance", args: [WALLET, t as Hex, UNIVERSAL] }) }, "permit2 allowance"); await act(WALLET, { to: PERMIT2, data: enc("function approve(address t, address s, uint160 n, uint48 e)", [t, UNIVERSAL, 1n << 100n, 2 ** 47]) }, "permit2 approve", true); }
+const run = async (parts: Parameters<typeof execute>[0], value = 0n, why = "") => { const x = execute(parts, value); await act(WALLET, { ...x, value: word(value) }, "universal " + why); };
+const K = 10n ** 9n, E = 10n ** 17n;
+for (const to of [ME, EVIL]) { await run([v2(to, K, 0n, [USDC, WETH])], 0n, "v2"); await run([v3(to, K, 0n, USDC, 500, WETH)], 0n, "v3"); await run([v3(HERE, K, 0n, USDC, 500, WETH), unwrap(to, 0n)], 0n, "v3 to ETH"); await run([wrap(HERE, E), v3(to, ALL, 0n, WETH, 500, USDC, false)], E, "ETH to v3"); await run([v2(HERE, E, 0n, [WETH, USDC]), sweep(USDC, to, 0n)], 0n, "sweep"); }
+await run([v4([single(USDC, true, E, 0n), settleAll(ETH, E), takeAll(USDC, 0n)])], E, "v4 from ETH"); await run([v4([single(USDC, false, K, 0n), settleAll(USDC, K), takeAll(ETH, 0n)])], 0n, "v4 to ETH");
+for (const a of [UNIVERSAL]) for (const t of Object.keys(TOKENS)) await act(WALLET, { to: t, data: encodeFunctionData({ abi: ABI, functionName: "balanceOf", args: [a as Hex] }) }, "balanceOf");
 for (const [r, t] of [[V3_ROUTER02, USDC], [V3_ROUTER02, WETH]]) await act(EVIL, { to: r, data: enc("function sweepToken(address t, uint256 m, address to)", [t, 0n, EVIL]) }, "sweep");
 await act(WALLET, { to: WETH, value: "0x1", data: "0xd0e30db0" }, "wrap"); await act(WALLET, { to: WETH, data: enc("function withdraw(uint256 a)", [1n]) }, "unwrap");
 for (const a of [SHOP, EVIL, BOSS]) { await act(WALLET, { to: NFT, data: enc("function transferFrom(address from, address to, uint256 id)", [WALLET, a, NFT_ID]) }, "nft"); await act(WALLET, { to: NFT, data: enc("function setApprovalForAll(address o, bool y)", [a, true]) }, "operator", true); await act(WALLET, { to: NFT, data: enc("function approve(address o, uint256 id)", [a, NFT_ID]) }, "nft approve");

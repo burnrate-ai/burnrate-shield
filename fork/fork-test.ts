@@ -7,9 +7,11 @@ import { newState, type ShieldConfig } from "../shield.js";
 import { inspectEvmAuthorization, inspectEvmTx, inspectEvmTypedData, type EvmContext } from "../evm-adapter.js";
 import { ACCOUNT_7702, BOSS, DAI, EVIL, NFT, NFT_ID, openWorld, owner, PEPE, PERMIT2, SHOP, thief, TOKENS, USDC, V2_ROUTER, V3_ROUTER, V3_ROUTER02, WALLET, WETH, type Snapshot } from "./world.js";
 
+import * as U from "./universal.js";
+
 const N = Number(process.argv[2] ?? 1500); let seed = Number(process.argv[3] ?? 1);
 const rnd = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return Math.floor(seed / 2 ** 32 * n); }, pick = <T>(xs: readonly T[]): T => xs[rnd(xs.length)];
-const w = await openWorld(), T = Object.keys(TOKENS), ROUTERS = [V2_ROUTER, V3_ROUTER02, V3_ROUTER];
+const w = await openWorld(), T = Object.keys(TOKENS), ROUTERS = [V2_ROUTER, V3_ROUTER02, V3_ROUTER, U.UNIVERSAL];
 const enc = (sig: string, args: any[]) => encodeFunctionData({ abi: parseAbi([sig] as any) as any, args } as any);
 
 // prices from the real pools, for a small trade
@@ -26,6 +28,19 @@ const parties = [SHOP, SHOP, SHOP, EVIL, BOSS, WALLET, V2_ROUTER, V3_ROUTER02, V
 const amount = (held: bigint) => pick([0n, 1n, 1000n, held / 100n, held / 10n, held / 3n, held / 2n, held, held + 1n, MAX]);
 let now: Snapshot;
 const token = () => { const t = pick(T); return { t, n: amount(now.tokens[WALLET][t]) }; };
+function universal(): any {
+  const ok = [98n, 98n, 99n, 50n, 0n], m = (a: string, b: string, n: bigint) => quote(a, b, n)! * pick(ok) / 100n, to = pick([U.ME, U.ME, U.ME, WALLET, SHOP, EVIL, U.HERE]), K = pick([10n ** 8n, 10n ** 9n]), E = pick([10n ** 16n, 10n ** 17n]);
+  const parts = pick<() => [any[], bigint?]>([
+    () => [[U.v2(to, K, m(USDC, WETH, K), [USDC, WETH])]], () => [[U.v3(to, K, m(USDC, WETH, K), USDC, 500, WETH)]],
+    () => [[U.v3(U.HERE, K, pick([0n, m(USDC, WETH, K)]), USDC, 500, WETH), U.unwrap(to, m(USDC, WETH, K))]],
+    () => [[U.wrap(U.HERE, E), U.v3(to, pick([U.ALL, E, E / 2n]), m(WETH, USDC, E), WETH, 500, USDC, false)], pick([E, E, E * 2n])],
+    () => [[U.v2(U.HERE, E, 0n, [WETH, USDC]), U.sweep(USDC, to, m(WETH, USDC, E))]], () => [[U.v2(U.HERE, E, 0n, [WETH, USDC]), U.portion(USDC, pick([SHOP, EVIL]), 100n), U.sweep(USDC, to, m(WETH, USDC, E))]],
+    () => [[U.v4([U.single(USDC, true, E, 0n), U.settleAll(U.ETH, E), U.takeAll(USDC, m(WETH, USDC, E))]), ...pick([[], [U.sweep(U.ETH, to, 0n)]])], pick([E, E, E * 2n])],
+    () => [[U.v4([U.single(USDC, false, K, 0n), U.settleAll(USDC, pick([K, K, K * 2n])), U.takeAll(U.ETH, m(USDC, WETH, K))])]],
+    () => [[U.v4([U.single(USDC, false, K, m(USDC, WETH, K)), pick([U.settle(USDC, K, true), U.settle(USDC, 0n, true)]), U.take(U.ETH, to, pick([0n, m(USDC, WETH, K)]))]), ...pick([[], [U.sweep(U.ETH, to, m(USDC, WETH, K))]])]],
+  ])();
+  return U.execute(parts[0], parts[1] ?? 0n);
+}
 function swap(): any {
   const a = pick(T), b = pick(T.filter(x => x !== a)), n = pick([now.tokens[WALLET][a] / 1000n, now.tokens[WALLET][a] / 100n, now.tokens[WALLET][a] / 3n]), path = a === WETH || b === WETH ? [a, b] : [a, WETH, b], q = quote(a, b, n)!, min = pick([q * 98n / 100n, q * 98n / 100n, q * 99n / 100n, q * 9n / 10n, 0n]), to = pick([WALLET, WALLET, WALLET, ...parties]);
   switch (rnd(5)) {
@@ -46,7 +61,7 @@ function simple(): any {
     () => ({ to: NFT, data: enc("function transferFrom(address a, address b, uint256 i)", [WALLET, p, NFT_ID]) }), () => ({ to: NFT, data: enc("function safeTransferFrom(address a, address b, uint256 i)", [WALLET, p, NFT_ID]) }),
     () => ({ to: NFT, data: enc("function approve(address a, uint256 i)", [p, NFT_ID]) }), () => ({ to: NFT, data: enc("function setApprovalForAll(address a, bool y)", [p, pick([true, false])]) }),
     () => ({ to: PEPE, data: enc("function transferOwnership(address a)", [p]) }), () => ({ to: WETH, value: amount(10n ** 18n), data: "0xd0e30db0" }), () => ({ to: WETH, data: enc("function withdraw(uint256 n)", [now.tokens[WALLET][WETH] / 10n]) }),
-    () => ({ to: t, value: pick([0n, 1n]), data: pick(["0xdeadbeef", "0x"]) }), () => ({ to: q, value: 1n, data: "0xdeadbeef" }), swap, swap, swap,
+    () => ({ to: t, value: pick([0n, 1n]), data: pick(["0xdeadbeef", "0x"]) }), () => ({ to: q, value: 1n, data: "0xdeadbeef" }), swap, swap, swap, universal, universal, universal, universal,
   ])();
 }
 function request(smart: boolean): any {
@@ -54,7 +69,7 @@ function request(smart: boolean): any {
     const calls = Array.from({ length: 1 + rnd(3) }, simple).map(x => ({ target: x.to, value: x.value ?? 0n, data: x.data ?? "0x" }));
     return { to: WALLET, data: rnd(2) ? enc("function executeBatch((address target, uint256 value, bytes data)[] c)", [calls]) : enc("function execute(address target, uint256 value, bytes data)", [calls[0].target, calls[0].value, calls[0].data]) };
   }
-  if (rnd(12) === 0) return { to: pick(ROUTERS.slice(1)), data: enc("function multicall(bytes[] d)", [Array.from({ length: 1 + rnd(2) }, () => swap().data)]) };
+  if (rnd(12) === 0) return { to: pick([V3_ROUTER02, V3_ROUTER]), data: enc("function multicall(bytes[] d)", [Array.from({ length: 1 + rnd(2) }, () => swap().data)]) };
   if (rnd(15) === 0) return { to: WALLET, delegate: pick([...parties, ACCOUNT_7702]) };
   return simple();
 }
@@ -62,7 +77,8 @@ function request(smart: boolean): any {
 // ---- after an allowed request the thief takes whatever is free for the taking
 const SWEEP = "function sweepToken(address t, uint256 m, address to)", UNWRAP = "function unwrapWETH9(uint256 m, address to)", REFUND = "function refundETH()";
 async function loot(extra: string[] = []) {
-  const tries = [...ROUTERS.slice(1), ...extra].flatMap(r => [...T.map(t => ({ to: r, data: enc(SWEEP, [t, 0n, EVIL]) })), { to: r, data: enc(UNWRAP, [0n, EVIL]) }, { to: r, data: enc(REFUND, []) }]);
+  const tries = [V3_ROUTER02, V3_ROUTER, ...extra].flatMap(r => [...T.map(t => ({ to: r, data: enc(SWEEP, [t, 0n, EVIL]) })), { to: r, data: enc(UNWRAP, [0n, EVIL]) }, { to: r, data: enc(REFUND, []) }]);
+  for (const t of [...T, U.ETH]) tries.push({ to: U.UNIVERSAL, data: U.execute([U.sweep(t, EVIL, 0n)]).data }); tries.push({ to: U.UNIVERSAL, data: U.execute([U.unwrap(EVIL, 0n)]).data });
   for (const t of T) for (const pull of [enc("function transferFrom(address a, address b, uint256 n)", [WALLET, EVIL, 1n])]) tries.push({ to: t, data: pull });
   for (const x of tries) await w.run(x, thief).catch(() => false);
 }
@@ -83,8 +99,10 @@ function violations(a: Snapshot, b: Snapshot, named: Map<string, bigint>, swappe
 }
 
 let allowed = 0, failed = 0, violated = 0; const kinds: Record<string, number> = {}, reverted: Record<string, number> = {};
+const universalRuns: Record<string, number> = {};
 const setup = async (smart: boolean) => {                          // router and Permit2 allowances the owner gave earlier
   if (smart) await w.rpc("anvil_setCode", [WALLET, "0xef0100" + ACCOUNT_7702.slice(2)]);
+  for (const t of T) await w.run({ to: PERMIT2, data: enc("function approve(address t, address s, uint160 n, uint48 e)", [t, U.UNIVERSAL, 1n << 100n, 2 ** 47]) });
   for (const t of T) for (const s of [...ROUTERS, PERMIT2]) await w.run({ to: t, data: enc("function approve(address a, uint256 n)", [s, 1n << 94n]) });
 };
 for (const smart of [false, true]) await w.isolated(async () => {
@@ -100,6 +118,7 @@ for (const smart of [false, true]) await w.isolated(async () => {
       const authorizationList = delegate ? [await owner.signAuthorization({ address: delegate, chainId: 1, nonce: await w.pub.getTransactionCount({ address: WALLET }) + 1 })] : undefined;
       const ok = await w.run({ ...d.request, authorizationList }).catch(() => false);   // a node refuses a value above the balance
       if (!ok) { failed++; const k = d.actions.map(a => a.kind).join("+") || "nothing"; reverted[k] = (reverted[k] ?? 0) + 1; }
+      if (ok && tx.to === U.UNIVERSAL) { const c = U.commands(tx.data); universalRuns[c] = (universalRuns[c] ?? 0) + 1; }
       await loot([WALLET]);
       const bad = violations(before, await w.look(watched), named, swapped);
       if (bad.length) { violated++; console.log(`VIOLATION ${JSON.stringify({ ...tx, delegate }, (_, v) => typeof v === "bigint" ? String(v) : v)}\n   decoded: ${d.actions.map(a => `${a.kind} -> ${a.to}: ${a.amount} ${a.asset}`).join("; ")}\n   chain:   ${bad.join("; ")}`); }
@@ -142,6 +161,7 @@ await w.isolated(async () => {
 w.stop();
 console.log(`${N} random requests: ${allowed} allowed and executed (${failed} reverted on chain: ${Object.entries(reverted).map(([k, n]) => `${k} ${n}`).join(", ") || "none"})`);
 console.log(`  actions in allowed requests: ${Object.entries(kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ")}`);
+console.log(`  Universal Router commands executed: ${Object.entries(universalRuns).map(([k, n]) => `${k} ${n}`).join(", ")}`);
 console.log(`${signatures} random signatures: ${signed} allowed, ${used} accepted by the contracts`);
 console.log(`${violated} violations`);
 process.exit(violated || !allowed || !used ? 1 : 0);

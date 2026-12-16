@@ -8,6 +8,7 @@
 // An OMITTED provenance is treated as untrusted here (the core library treats it as owner-authored).
 import { decodeAbiParameters, decodeFunctionData, isAddress, parseAbi, parseAbiParameters, toFunctionSelector, type Hex } from "viem";
 import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
+import { EXECUTE, readUniversalRouter } from "./universal-router.js";
 
 type Num = bigint | string | number;
 export interface EvmTx {
@@ -194,10 +195,10 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
     // undecoded call matches the allowlist only if the owner listed the target in `contracts` as well.
     else out.push({ kind: "contract_call", to: callable.has(target) ? target : "undecoded-call:" + target, amount: value, ...native });
   };
-  const abi = BY_SELECTOR.get(data.slice(0, 10) as Hex);
-  if (!abi) return unknown();
-  let a: any[];
-  try { a = (decodeFunctionData({ abi: [abi], data }).args ?? []) as unknown as any[]; }
+  const abi = BY_SELECTOR.get(data.slice(0, 10) as Hex), universal = isRouter && EXECUTE.has(data.slice(0, 10));
+  if (!abi && !universal) return unknown();
+  let a: any[] = [];
+  if (abi) try { a = (decodeFunctionData({ abi: [abi], data }).args ?? []) as unknown as any[]; }
   catch { throw new Refuse(`calldata does not match ${sig(abi)}`); }
 
   const balances = new Map(Object.entries(ctx.tokenBalances ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
@@ -222,16 +223,21 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
     const inAsset = tokenIn === "native" ? native : tok(tokenIn);
     if (tokenIn !== "native" && !erc20(tokenIn)) throw new Refuse(`balance of token ${tokenIn} is unknown`);
     // A truthful quote does not help if the output token itself is worthless or attacker-made.
-    if (!(ctx.swapTokens ?? []).some(x => addr(x, "swap token") === tokenOut)) throw new Refuse(`swap output token ${tokenOut} is not one the owner approved (swapTokens)`);
+    if (!(ctx.swapTokens ?? []).some(x => addr(x, "swap token") === (tokenOut === "native" ? weth : tokenOut))) throw new Refuse(`swap output token ${tokenOut} is not one the owner approved (swapTokens)`);
     // proceeds sent elsewhere are ALSO a payment to that address; the swap itself is still judged below
     if (recipient !== wallet) out.push({ kind: "erc20_transfer", to: recipient, amount: amountIn, ...inAsset });
-    const quote = ctx.quoteOut?.(tokenIn, tokenOut, amountIn);
+    const quote = ctx.quoteOut?.(tokenIn, tokenOut === "native" ? weth! : tokenOut, amountIn);
     if (minOut > 0n && (quote == null || quote <= 0n)) throw new Refuse("no trusted quote to judge the swap's minimum output");
     const slippageBps = minOut === 0n ? 10000 : minOut >= quote! ? 0 : Number(((quote! - minOut) * 10000n + quote! - 1n) / quote!);
     out.push({ kind: "swap", to: target, amount: amountIn, slippageBps, ...inAsset });
   };
 
   const weth = ctx.wrappedNative == null ? undefined : addr(ctx.wrappedNative, "wrapped native token");
+  if (!abi) {
+    const u = readUniversalRouter(data, value, wallet, target, weth);
+    for (const p of u.permits) grant(addr(p.token), addr(p.spender), p.amount);
+    return swap(u.tokenIn, u.tokenOut, u.amountIn, u.minOut, wallet);
+  }
   const s = sig(abi);
   switch (s) {
     case "deposit()":
@@ -434,13 +440,17 @@ const list = (v: unknown): any[] => { if (!Array.isArray(v) || !v.length) throw 
 // the original can change afterwards. It has no `account` / `chain` (your wallet client supplies them); `chainId` is set.
 export type EvmDecision<T> = Decision & { actions: ProposedTx[]; request?: T };
 
+export function freezeRequest(raw: EvmTx, ctx: EvmContext): EvmTx {
+  const { account, chain, input, ...rest } = checkedTx(raw), data = same(rest.data, input, "data and input", v => String(v).toLowerCase());
+  if (account != null && addr(typeof account === "object" ? account.address : account, "account") !== addr(ctx.wallet, "wallet")) throw new Refuse("transaction is not from this wallet");
+  const chainId = same(rest.chainId, chain?.id, "chainId and chain", BigInt) ?? ctx.chainId;
+  return freeze({ ...rest, ...(data != null && { data }), ...(chainId != null && { chainId }) });
+}
+export const evmFee = (tx: EvmTx, ctx: EvmContext) => ({ chain: `evm:${ctx.chainId ?? ""}`, amount: checkFee(tx, ctx.maxFee ?? MAX_FEE), balance: ctx.nativeBalance, budget: ctx.maxSessionFee });
 export function inspectEvmTx(raw: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTx> {
-  let tx: EvmTx = {};
-  const d = inspectAll(() => evmToProposedTxs(tx = checkedTx(raw), ctx), ctx.provenance, cfg, state,
-    () => ({ chain: `evm:${ctx.chainId ?? ""}`, amount: checkFee(tx, ctx.maxFee ?? MAX_FEE), balance: ctx.nativeBalance, budget: ctx.maxSessionFee }));
-  if (!d.allow) return d;
-  const { account, chain, input, ...rest } = tx, chainId = tx.chainId ?? chain?.id ?? ctx.chainId, data = tx.data ?? input;
-  return { ...d, request: freeze({ ...rest, ...(data != null && { data }), ...(chainId != null && { chainId }) }) };
+  let request: EvmTx = {};
+  const d = inspectAll(() => evmToProposedTxs(request = freezeRequest(raw, ctx), ctx), ctx.provenance, cfg, state, () => evmFee(request, ctx));
+  return d.allow ? { ...d, request } : d;
 }
 export function inspectEvmTypedData(raw: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTypedData> {
   let td: EvmTypedData | undefined;
