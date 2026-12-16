@@ -1,10 +1,14 @@
-// Uniswap Universal Router: what the decoder reduces a call to, and what it refuses. Run: npx tsx universal-test.ts
+// Swap routers: Uniswap Universal Router and Jupiter. What the decoder reduces a call to, and what it refuses. Run: npx tsx router-test.ts
 import { decodeFunctionData, encodeFunctionData, parseAbi } from "viem";
 import { readUniversalRouter } from "./universal-router.js";
 import { evmToProposedTxs, inspectEvmTx, type EvmContext } from "./evm-adapter.js";
 import { newState } from "./shield.js";
 import * as U from "./fork/universal.js";
 import { encodeAbiParameters, parseAbiParameters } from "viem";
+import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { createTransferInstruction, NATIVE_MINT, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { JUPITER } from "./jupiter-route.js";
+import { inspectSolanaTx, solanaToProposedTxs, type SolanaContext } from "./solana-adapter.js";
 import { check, equal, finish } from "./test-util.js";
 
 const A = (n: string) => ("0x" + n.repeat(40).slice(0, 40)) as `0x${string}`, WALLET = A("a1"), EVIL = A("e6"), USDC = A("c3"), WETH = A("c4"), DAI = A("d5"), R = U.UNIVERSAL, { ME, HERE, ALL, ETH } = U;
@@ -84,4 +88,40 @@ const permit = (spender: string, n: bigint): any => ["0a", encodeAbiParameters(p
 equal("a permit inside is an approval", evmToProposedTxs(U.execute([permit(R, 100n), U.v2(ME, 100n, 5n, [USDC, WETH])]), ctx()).map(a => [a.kind, a.to, a.amount]), [["approve", R, 100n], ["swap", R, 100n]]);
 check("a permit for a stranger", inspectEvmTx(U.execute([permit(EVIL, 100n), U.v2(ME, 100n, 5n, [USDC, WETH])]), ctx(), cfg, newState(0n)), false, /approval to/);
 check("an unlimited permit", inspectEvmTx(U.execute([permit(R, (1n << 160n) - 1n), U.v2(ME, 100n, 5n, [USDC, WETH])]), ctx(), cfg, newState(0n)), false, /unlimited/);
+
+// ---------------------------------------------------------------- Jupiter
+const K = () => Keypair.generate().publicKey, W = K(), me = W.toBase58(), mintA = K(), mintB = K(), shop = K(), evil = K(), JUP = new PublicKey(JUPITER), WSOL = NATIVE_MINT, b58 = (p: PublicKey) => p.toBase58();
+const srcA = K(), dstB = K(), dstShop = K(), wsol = K(), le = (n: bigint | number, k: number) => Buffer.from(BigInt(n).toString(16).padStart(k * 2, "0"), "hex").reverse();
+const body = (amount: bigint | number, out: bigint | number, slip = 100, fee = 0) => Buffer.concat([le(amount, 8), le(out, 8), le(slip, 2), le(fee, 2), le(0, 2), Buffer.from([1, 0, 0, 0, 9, 9])]);
+const keys = (ks: PublicKey[]) => ks.map(pubkey => ({ pubkey, isSigner: pubkey.equals(W), isWritable: true }));
+const route = (d: Buffer, o: any = {}) => { const { user = W, src = srcA, dst = dstB, a = mintA, b = mintB, extra = JUP } = o; return new TransactionInstruction({ programId: JUP, keys: keys([user, src, dst, a, b, TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, extra, evil, JUP]), data: Buffer.concat([Buffer.from("bb64facc31c4af14", "hex"), d]) }); };
+const shared = (d: Buffer, o: any = {}) => { const { user = W, src = srcA, dst = dstB, a = mintA, b = mintB } = o; return new TransactionInstruction({ programId: JUP, keys: keys([evil, user, src, evil, evil, dst, a, b, TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID, evil, JUP]), data: Buffer.concat([Buffer.from("d19853937cfed8e9", "hex"), Buffer.from([3]), d]) }); };
+const ser = (...x: TransactionInstruction[]) => new Transaction({ feePayer: W, recentBlockhash: b58(evil) } as any).add(...x).serialize({ requireAllSignatures: false }).toString("base64");
+const sctx = (o: Partial<SolanaContext> = {}): SolanaContext => ({ wallet: me, provenance: "user", solBalance: 1000n, swapTokens: [b58(mintB), b58(WSOL)], quoteOut: () => 1000n, tokenAccounts: { [b58(srcA)]: { owner: me, mint: b58(mintA), amount: 500n }, [b58(dstB)]: { owner: me, mint: b58(mintB), amount: 0n }, [b58(dstShop)]: { owner: b58(shop), mint: b58(mintB) }, [b58(wsol)]: { owner: me, mint: b58(WSOL), amount: 10n } }, ...o });
+const sol = (x: TransactionInstruction[], o = {}) => solanaToProposedTxs(ser(...x), sctx(o)).map(a => [a.kind, a.to, a.asset, a.amount, a.balance, a.slippageBps ?? -1]), stop = (name: string, x: TransactionInstruction[], why: RegExp, o = {}) => { let d; try { sol(x, o); d = { allow: true, reason: "no error" }; } catch (e) { d = { allow: false, reason: (e as Error).message }; } check(name, d, false, why); };
+for (const [name, f] of [["route_v2", route], ["shared_accounts_route_v2", shared]] as const) {
+  equal(`jup ${name}`, sol([f(body(100, 1000))]), [["swap", JUPITER, b58(mintA), 100n, 500n, 100]]);
+  equal(`jup ${name}: the platform fee counts as a loss`, sol([f(body(100, 1000, 100, 100))])[0][5], 200);
+  equal(`jup ${name}: proceeds for someone else are a payment to them`, sol([f(body(100, 1000), { dst: dstShop })]).map(x => x.slice(0, 4)), [["spl_transfer", b58(shop), b58(mintA), 100n], ["swap", JUPITER, b58(mintA), 100n]]);
+  stop(`jup ${name}: more than the balance`, [f(body(501, 1000))], /more than the known balance/); equal(`jup ${name}: the whole balance`, sol([f(body(500, 1000))]).length, 1);
+  stop(`jup ${name}: an unapproved output`, [f(body(100, 1000))], /swapTokens/, { swapTokens: [] }); stop(`jup ${name}: source of another mint`, [f(body(100, 1000), { a: mintB })], /source account/); stop(`jup ${name}: source not resolved`, [f(body(100, 1000), { src: evil })], /source account/);
+  stop(`jup ${name}: source of someone else`, [f(body(100, 1000), { src: dstShop, a: mintB })], /source account/); stop(`jup ${name}: destination not resolved`, [f(body(100, 1000), { dst: evil })], /destination account/); stop(`jup ${name}: destination of another mint`, [f(body(100, 1000), { dst: srcA })], /destination account/);
+  stop(`jup ${name}: another signer's tokens`, [f(body(100, 1000), { user: evil })], /another signer/); for (const quoteOut of [undefined, () => undefined, () => 0n]) stop(`jup ${name}: no usable quote`, [f(body(100, 1000))], /no trusted quote/, { quoteOut });
+  equal(`jup ${name}: no minimum at all`, sol([f(body(100, 1000, 10000))], { quoteOut: undefined })[0][5], 10000); equal(`jup ${name}: better than the quote`, sol([f(body(100, 5000))])[0][5], 0); equal(`jup ${name}: slippage is rounded up`, sol([f(body(100, 1000))], { quoteOut: () => 991n })[0][5], 11);
+  stop(`jup ${name}: slippage above 100%`, [f(body(100, 1000, 10001))], /malformed/); stop(`jup ${name}: fee above 100%`, [f(body(100, 1000, 0, 10001))], /malformed/); stop(`jup ${name}: truncated`, [f(body(100, 1000).subarray(0, 21))], /truncated Jupiter/); equal(`jup ${name}: just the fixed fields`, sol([f(body(100, 1000).subarray(0, 22))]).length, 1);
+  equal(`jup ${name}: a fee of 100%`, sol([f(body(100, 1000, 0, 10000))])[0][5], 10000);
+  equal(`jup ${name}: not read unless the owner allows swaps`, sol([f(body(100, 1000))], { swapTokens: undefined })[0][0], "contract_call");
+  equal(`jup ${name}: a maximum amount is not negative`, (() => { try { return sol([f(body((1n << 64n) - 1n, 1000))]); } catch (e) { return (e as Error).message; } })(), "the Jupiter swap spends more than the known balance");
+}
+{ const few = route(body(100, 1000)); few.keys = few.keys.slice(0, 9); stop("jup too few accounts", [few], /truncated Jupiter/); const s2 = shared(body(100, 1000)); s2.keys = s2.keys.slice(0, 11); stop("jup too few accounts, shared", [s2], /truncated Jupiter/); }
+equal("jup optional destination account", sol([route(body(100, 1000), { dst: evil, extra: dstShop })]).map(x => x[1]), [b58(shop), JUPITER]);
+{ const big = 10n ** 9n, s = newState(0n), one = (x: TransactionInstruction, o = {}) => inspectSolanaTx(ser(x), sctx({ solBalance: big, ...o }), { allowlist: new Set([JUPITER]), maxFractionBps: 5000 }, s); check("jup a swap through the rules", one(route(body(100, 1000))), true); equal("jup a swap is charged for accounts its pools may open", s.fees!.get("solana")!.used, 2_005_000n);
+  one(new TransactionInstruction({ programId: JUP, keys: keys([W]), data: Buffer.from("01", "hex") })); equal("jup other instructions are not", s.fees!.get("solana")!.used, 2_010_000n); one(route(body(100, 1000)), { swapTokens: undefined }); equal("jup nor is an unread swap", s.fees!.get("solana")!.used, 2_015_000n); }
+equal("jup older instructions stay unread", sol([new TransactionInstruction({ programId: JUP, keys: keys([W]), data: Buffer.from("e517cb977ae3ad2a010000002f0000640001b98f1ca30e0000009e3ee91e00000000b80b00", "hex") })])[0][0], "contract_call");
+equal("jup another program with the same data", sol([Object.assign(route(body(100, 1000)), { programId: evil })])[0][0], "contract_call");
+const wrapIt = SystemProgram.transfer({ fromPubkey: W, toPubkey: wsol, lamports: 300 });
+equal("jup wrapped SOL is measured against all the SOL", sol([wrapIt, route(body(310, 1000), { src: wsol, a: WSOL })]), [["swap", JUPITER, "SOL", 310n, 1010n, 100]]);
+stop("jup more wrapped SOL than there is", [wrapIt, route(body(311, 1000), { src: wsol, a: WSOL })], /more than the known balance/);
+equal("jup tokens transferred in first can be swapped", (() => { const second = K(); return sol([createTransferInstruction(srcA, second, W, 50), route(body(50, 1000), { src: second })], { tokenAccounts: { ...sctx().tokenAccounts, [b58(second)]: { owner: me, mint: b58(mintA) } } })[0][4]; })(), 50n);
+equal("jup proceeds can be passed on up to the guaranteed minimum", sol([route(body(100, 1000)), createTransferInstruction(dstB, dstShop, W, 990)])[1].slice(0, 5), ["spl_transfer", b58(shop), b58(mintB), 990n, 990n]);
 finish();

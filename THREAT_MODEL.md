@@ -32,6 +32,7 @@ Every field must come from a source the agent cannot write to. Leaving one out r
 | `lookupTables` (Solana) | your RPC node | refused | a payee is misread | `sol table not resolved` |
 | `nfts` | your own list | collection refused | an approval of token 0 can look like a revoke | `evm approve(attacker, 0) on an NFT grants token 0` |
 | `routers`, `swapTokens` | the owner | swap refused | swaps go through an unknown contract | `evm swap on an unlisted router`, `evm swap with no swapTokens configured` |
+| simulation result | your RPC node, for the exact same bytes | refused if a balance is missing | losses look smaller than they are | `evm simulation leaves a token out`, `sol balance before unknown` |
 | `quoteOut` | a price source other than the router | swap refused | losses look smaller than they are | `evm no usable quote` |
 | `chainId` | your config | request of any chain accepted | refused | `evm wrong chain` |
 | `state` | keep one per session | **no refusal:** duplicates, velocity, session totals, swap losses and fees are not tracked | limits reset | `first payment` / `same payment again` |
@@ -46,6 +47,8 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 - A wrong amount to the right payee, below the limits.
 - Tokens that charge a fee on transfer. A router checks the minimum output before the token takes its fee, so you receive less than the limit suggests. Keep such tokens out of `swapTokens`.
 - Solana rent is counted as an upper bound, so a small payment that opens an account may look larger than it is.
+- What a listed program does after the check, even if you passed a simulation of it.
+- Small charges inside a Jupiter route: pools may open accounts at the wallet's expense. Each swap is charged 0.002 SOL to the session fee budget for this.
 - A bad deal at a fair price: the Shield compares a swap with your quote, not with your interests.
 - Fees your wallet fills in after the check (the viem wrapper sees them; a bare `inspectEvmTx` does not).
 - What a Permit2 witness (an order's terms) says, if you list its spender in `witnessSpenders`.
@@ -54,7 +57,7 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 
 ## Not supported, therefore refused
 
-Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH, router multicalls with ETH attached, V2 exact-output and fee-on-transfer functions, smart-contract creation, opaque hashes, durable nonces, any typed data other than ERC-2612, DAI and Permit2 permits and EIP-3009.
+Aggregators other than Jupiter, the older Jupiter instructions, V3 multi-hop paths and ETH payouts outside the Universal Router, Universal Router calls with interface fees or other recipients, router multicalls with ETH attached, V2 exact-output and fee-on-transfer functions, smart-contract creation, opaque hashes, durable nonces, any typed data other than ERC-2612, DAI and Permit2 permits and EIP-3009.
 
 ## How it is checked
 

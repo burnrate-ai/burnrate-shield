@@ -4,6 +4,7 @@
 // the owner allowlisted it). NOTE: allowlisting a Solana program trusts it with the wallet's signature: it can move
 // the wallet's tokens through CPI without any approval. Allowlist programs sparingly.
 import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
+import { JUPITER, readJupiter } from "./jupiter-route.js";
 
 export interface SolanaContext {
   wallet: string;
@@ -13,6 +14,9 @@ export interface SolanaContext {
   // not to exist, so creating it for someone else counts as a payment of its rent.
   tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint }>;
   lookupTables?: Record<string, string[]>;              // resolved address lookup tables used by the transaction
+  // Jupiter swaps are read only if the owner lists the mints they agree to receive. wSOL counts as SOL.
+  swapTokens?: string[];
+  quoteOut?: (mintIn: string, mintOut: string, amountIn: bigint) => bigint | undefined;   // trusted market quote
   maxPriorityFeeLamports?: bigint;                      // default 0.01 SOL
   maxSessionFeeLamports?: bigint;                       // all fees in one state, default 20% of the SOL balance
 }
@@ -237,6 +241,23 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
       throw new Error(`unsupported token instruction ${d[0]}`);
     }
 
+    const j = p === JUPITER && ctx.swapTokens ? readJupiter(ix.accounts, d) : null;
+    if (j) {
+      const src = known.get(j.source), dst = known.get(j.destination);
+      if (j.authority !== wallet) throw new Error("the Jupiter swap spends another signer's tokens");
+      if (!src || src.owner !== wallet || src.mint !== j.mintIn) throw new Error("the source account of the Jupiter swap was not resolved");
+      if (!dst || dst.mint !== j.mintOut) throw new Error("the destination account of the Jupiter swap was not resolved");
+      if (!ctx.swapTokens!.includes(j.mintOut)) throw new Error(`swap output token ${j.mintOut} is not one the owner approved (swapTokens)`);
+      const held = (src.amount ?? 0n) + (added.get(j.source) ?? 0n);
+      if (j.amountIn > held) throw new Error("the Jupiter swap spends more than the known balance");
+      // wrapped just for this swap: its share is measured against all the wallet's SOL
+      const from = WSOL.has(j.mintIn) ? { ...sol, balance: ctx.solBalance + (src.amount ?? 0n) } : { asset: j.mintIn, balance: held, provenance };
+      if (dst.owner !== wallet) out.push({ kind: "spl_transfer", to: dst.owner, amount: j.amountIn, ...from }); else credit(j.destination, j.minOut);
+      const quote = ctx.quoteOut?.(j.mintIn, j.mintOut, j.amountIn);
+      if (j.minOut > 0n && (quote == null || quote <= 0n)) throw new Error("no trusted quote to judge the swap's minimum output");
+      out.push({ kind: "swap", to: p, amount: j.amountIn, slippageBps: j.minOut === 0n ? 10000 : j.minOut >= quote! ? 0 : Number(((quote! - j.minOut) * 10000n + quote! - 1n) / quote!), ...from });
+      continue;
+    }
     out.push({ kind: "contract_call", to: p, amount: 0n, ...sol });
   }
   for (const [owner, lamports] of rent) paySol(wallet, owner, lamports);
@@ -245,10 +266,14 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   return out;
 }
 
+// Pools a Jupiter route goes through may open bookkeeping accounts of their own at the wallet's expense. Seen on mainnet:
+// up to 0.0014 SOL per swap. It cannot be read from the transaction, so each swap is charged this much to the fee budget.
+export const SWAP_EXTRAS = 2_000_000n;
 export function solanaFee(raw: string | Uint8Array, ctx: SolanaContext) {
   const t = parseSolanaTransaction(raw, ctx.lookupTables);
-  const amount = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;      // the first signer pays
-  return { chain: "solana", amount, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
+  const network = t.signers[0] === ctx.wallet ? priorityFeeOf(t) + 5000n * BigInt(t.signers.length) : 0n;     // the first signer pays
+  const swaps = ctx.swapTokens ? t.instructions.filter(i => i.programId === JUPITER && readJupiter(i.accounts, i.data)).length : 0;
+  return { chain: "solana", amount: network + BigInt(swaps) * SWAP_EXTRAS, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
 }
 // `request` is a private copy of the bytes that were judged, present only when they are allowed. Sign it.
 export function inspectSolanaTx(raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {

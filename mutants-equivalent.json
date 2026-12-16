@@ -64,5 +64,11 @@
     "op": "> to >=",
     "code": "add(got, a, m > x.min",
     "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "solana-adapter.ts",
+    "op": ">= to >",
+    "code": "j.minOut >= quote! ? 0",
+    "why": "At equality the formula gives 0 as well."
   }
 ]

@@ -11,11 +11,11 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(fileURLToPath(import.meta.url)), OUT = join(ROOT, "mutants");
 const opt = (k, d) => process.argv.find(a => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? d;
-const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts").split(",");
-const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge"], "evm-adapter.ts": ["edge", "decoder", "guard", "universal"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated"], "universal-router.ts": ["universal"], "simulated.ts": ["simulated"] };
+const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts").split(",");
+const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge"], "evm-adapter.ts": ["edge", "decoder", "guard", "router"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router"], "universal-router.ts": ["router"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated"] };
 const OTHER = ["chains", "audit", "guard", "decoder"];
 const COPY = ["shield", "evm-adapter", "solana-adapter", "starknet-adapter", "near-adapter", "aptos-adapter", "price-guard", "jupiter", "guard-viem", "guard-solana", "refusal", "test-util",
-  "core-test", "chains-test", "audit-test", "universal-router", "simulated", "guard-test", "decoder-test", "edge-test", "universal-test", "simulated-test"].map(f => f + ".ts").concat("package.json", "fork/universal.ts");
+  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test"].map(f => f + ".ts").concat("package.json", "fork/universal.ts");
 const OPS = [
   [">= to >", />=/g, ">"], ["> to >=", /(?<![=>-])>(?![=>])/g, ">="], ["< to <=", /(?<![=<])<(?![=<])/g, "<="], ["<= to <", /<=/g, "<"],
   ["=== to !==", /===/g, "!=="], ["!== to ===", /!==/g, "==="], ["== to !=", /(?<![=!<>])==(?!=)/g, "!="], ["!= to ==", /!=(?!=)/g, "=="],
@@ -42,7 +42,7 @@ for (const file of TARGETS) readFileSync(join(ROOT, file), "utf8").replace(/\r\n
   } }
 });
 const live = sites.filter(m => !isEquivalent(m));
-const stale = TARGETS.length === 11 ? equivalent.filter((_, i) => !excused.has(i)) : [];
+const stale = TARGETS.length === 12 ? equivalent.filter((_, i) => !excused.has(i)) : [];
 for (const e of stale) console.log(`STALE entry in mutants-equivalent.json: ${e.file} | ${e.op} | ${e.code}`);
 const picked = live.map(m => [rnd(), m]).sort((a, b) => a[0] - b[0]).slice(0, size).map(x => x[1]);
 console.log(`${sites.length} sites, ${sites.length - live.length} recorded as equivalent, ${picked.length} tested${all ? "" : `, seed ${seed0}`}`);

@@ -16,6 +16,8 @@ Breaking changes:
 Added:
 
 - `guardAccount` (viem) and `guardSolana`: wallet wrappers through which no signature passes unjudged.
+- Uniswap Universal Router (V2, V3, V4) and Jupiter v6 (`route_v2`, `shared_accounts_route_v2`).
+- `inspectEvmSimulated` and `inspectSolanaSimulated`: judge a call the decoder cannot read by its simulated effects.
 - The package can be built and installed (`npm pack`); Node 20 or later.
 - `corpus-test.ts` and `fork/`: decoded actions checked against real effects. They found that rent of Token-2022 accounts was understated; it is now an upper bound.
 - Decisions carry `request`, a private copy of what was judged. Sign it instead of the original object.

@@ -7,7 +7,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { decodeFunctionData, parseAbi } from "viem";
-import { solanaToProposedTxs } from "./solana-adapter.js";
+import { JUPITER, readJupiter } from "./jupiter-route.js";
+import { parseSolanaTransaction, solanaToProposedTxs, SWAP_EXTRAS } from "./solana-adapter.js";
 import { evmToProposedTxs } from "./evm-adapter.js";
 import { newState, type ProposedTx } from "./shield.js";
 import { inspectSolanaSimulated } from "./simulated.js";
@@ -28,6 +29,15 @@ const sum = (xs: ProposedTx[], f: (a: ProposedTx) => boolean) => xs.filter(f).re
 function solana(r: SolRecord): { actions: ProposedTx[]; gaps: string[] } {
   const actions = solanaToProposedTxs(r.raw, solanaContext(r)), wallet = r.keys[0], gaps: string[] = [];
   const said = (who: string, asset: string) => sum(actions, a => a.kind === "spl_transfer" && a.to === who && a.asset === asset);
+  const swaps = parseSolanaTransaction(r.raw, solanaContext(r).lookupTables).instructions.filter(i => i.programId === JUPITER).map(i => readJupiter(i.accounts, i.data)!).filter(Boolean);
+  if (swaps.length) {                                              // pools gain, so the wallet's own books are compared
+    const total = (t: SolRecord["tpre"], mint: string) => Object.values(t).reduce((n, [o, m, a]) => o === wallet && m === mint ? n + BigInt(a) : n, 0n), ours = new Set(Object.values({ ...r.tpre, ...r.tpost }).filter(x => x[0] === wallet).map(x => x[1]));
+    for (const mint of ours) { const lost = total(r.tpre, mint) - total(r.tpost, mint), told = sum(actions, a => a.amount > 0n && (a.asset === mint || (mint === WSOL && a.asset === "SOL"))); if (lost > told) gaps.push(`${lost} of ${mint} left the wallet, ${told} named`); }
+    const lamports = (xs: number[], t: SolRecord["tpre"]) => r.keys.reduce((n, k, i) => k === wallet || t[i]?.[0] === wallet ? n + BigInt(xs[i]) : n, 0n), lost = lamports(r.pre, r.tpre) - lamports(r.post, r.tpost) - BigInt(r.fee), told = sum(actions, a => a.asset === "SOL");
+    if (lost > told + BigInt(swaps.length) * SWAP_EXTRAS) gaps.push(`the wallet lost ${lost} lamports, ${told} named`);
+    for (const s of swaps) if (s.mintOut !== WSOL && swaps.length === 1 && Object.entries(r.tpost).some(([i, [o]]) => o === wallet && r.keys[Number(i)] === s.destination)) { const got = total(r.tpost, s.mintOut) - total(r.tpre, s.mintOut) + (s.mintIn === s.mintOut ? s.amountIn : 0n); if (got < s.minOut) gaps.push(`the swap paid ${got} of ${s.mintOut}, at least ${s.minOut} expected`); bump(totals, "swaps whose payout was checked"); }
+    return { actions, gaps };
+  }
   for (const [i, [owner, mint, amount]] of Object.entries(r.tpost)) {
     if (owner === wallet || mint === WSOL) continue;               // wrapped SOL is counted in lamports below
     const gain = BigInt(amount) - BigInt(r.tpre[Number(i)]?.[2] ?? 0);

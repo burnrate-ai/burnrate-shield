@@ -1,5 +1,6 @@
 // Builds the pinned corpus of real mainnet transactions that corpus-test.ts replays offline. Public RPC, read-only.
 //   npx tsx corpus-fetch.ts solana <firstSlot> <transactions wanted>
+//   npx tsx corpus-fetch.ts jupiter <transactions wanted>
 //   npx tsx corpus-fetch.ts evm <ethereum|base> <firstBlock> <blocks>
 //   npx tsx corpus-fetch.ts rare <ethereum|base> <firstBlock> <transactions wanted of each kind> <most blocks to read>
 // Each file keeps what the chain itself reports about the effects, so the test needs no node:
@@ -7,6 +8,7 @@
 // `sample` files hold EVERY successful transaction of their blocks (they measure coverage); the others are selected.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
+import { JUPITER } from "./jupiter-route.js";
 import { solanaToProposedTxs } from "./solana-adapter.js";
 import { ROUTERS, solanaContext, TOPICS, WETH, type EvmRecord, type SolRecord } from "./corpus-lib.js";
 
@@ -28,6 +30,33 @@ const save = (name: string, about: object, records: unknown[]) => {
 };
 const SKIP = new Set(["Vote111111111111111111111111111111111111111"]);
 
+function solRecord(t: any, j: any): SolRecord {
+  const m = j.message, meta = t.meta, loaded = meta.loadedAddresses ?? { writable: [], readonly: [] }, keys: string[] = [...m.accountKeys, ...loaded.writable, ...loaded.readonly];
+  const bal = (xs: any[]) => Object.fromEntries((xs ?? []).map((b: any) => [b.accountIndex, [b.owner, b.mint, b.uiTokenAmount.amount]]));
+  const tables: Record<string, Record<number, string>> = {}; let w = 0, r = 0;   // the lookup tables as the chain resolved them
+  for (const l of m.addressTableLookups ?? []) for (const i of l.writableIndexes) (tables[l.accountKey] ??= {})[i] = loaded.writable[w++];
+  for (const l of m.addressTableLookups ?? []) for (const i of l.readonlyIndexes) (tables[l.accountKey] ??= {})[i] = loaded.readonly[r++];
+  return { id: j.signatures[0], raw: t.transaction[0], keys, pre: meta.preBalances, post: meta.postBalances, fee: meta.fee, tpre: bal(meta.preTokenBalances), tpost: bal(meta.postTokenBalances), tables };
+}
+// Recent direct calls of the Jupiter instructions the decoder reads.
+async function jupiter(want: number) {
+  const out: SolRecord[] = []; let before: string | undefined, seen = 0;
+  while (out.length < want) {
+    const sigs: any[] = await rpc("solana", "getSignaturesForAddress", [JUPITER, { limit: 1000, before }]); before = sigs.at(-1).signature;
+    for (const s of sigs.filter(x => !x.err)) {
+      if (out.length >= want) break; seen++; await sleep(250);
+      const j = await rpc("solana", "getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1 }]); if (!j) continue;
+      const keys = [...j.transaction.message.accountKeys, ...(j.meta.loadedAddresses?.writable ?? []), ...(j.meta.loadedAddresses?.readonly ?? [])];
+      if (!j.transaction.message.instructions.some((i: any) => keys[i.programIdIndex] === JUPITER && isV2(i.data))) continue;
+      const t = await rpc("solana", "getTransaction", [s.signature, { encoding: "base64", maxSupportedTransactionVersion: 1 }]); if (t) out.push(solRecord(t, j.transaction));
+      if (out.length % 20 === 0) console.log(`${out.length} of ${seen}`);
+    }
+  }
+  save("solana-jupiter", { chain: "solana", selection: "recent successful direct calls of Jupiter route_v2 and shared_accounts_route_v2" }, out);
+}
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const isV2 = (data: string) => { let n = 0n; for (const c of data) n = n * 58n + BigInt(B58.indexOf(c)); const h = n.toString(16); return /^(bb64facc31c4af14|d19853937cfed8e9)/.test(h); };
+
 async function solana(first: number, want: number) {
   const opt = { maxSupportedTransactionVersion: 1, transactionDetails: "full", rewards: false }, sample: SolRecord[] = [], chosen: SolRecord[] = [], blocks: number[] = [];
   let seen = 0;
@@ -41,11 +70,7 @@ async function solana(first: number, want: number) {
       const keys: string[] = [...m.accountKeys, ...loaded.writable, ...loaded.readonly];
       if (meta.err || m.instructions.some((i: any) => SKIP.has(keys[i.programIdIndex]))) return;
       seen++;
-      const bal = (xs: any[]) => Object.fromEntries((xs ?? []).map((b: any) => [b.accountIndex, [b.owner, b.mint, b.uiTokenAmount.amount]]));
-      const tables: Record<string, Record<number, string>> = {}; let w = 0, r = 0;   // the lookup tables as the chain resolved them
-      for (const l of m.addressTableLookups ?? []) for (const i of l.writableIndexes) (tables[l.accountKey] ??= {})[i] = loaded.writable[w++];
-      for (const l of m.addressTableLookups ?? []) for (const i of l.readonlyIndexes) (tables[l.accountKey] ??= {})[i] = loaded.readonly[r++];
-      const rec: SolRecord = { id: j.signatures[0], raw: t.transaction[0], keys, pre: meta.preBalances, post: meta.postBalances, fee: meta.fee, tpre: bal(meta.preTokenBalances), tpost: bal(meta.postTokenBalances), tables };
+      const rec = solRecord(t, j);
       if (whole) { sample.push(rec); return; }
       try { if (!solanaToProposedTxs(rec.raw, solanaContext(rec)).some(a => a.kind === "contract_call")) { chosen.push(rec); got++; } } catch { /* refused: nothing to compare */ }
     });
@@ -92,5 +117,5 @@ async function rare(chain: string, first: number, want: number, maxBlocks: numbe
 }
 (async () => {
   const [what, a, b, c, d] = process.argv.slice(2);
-  if (what === "solana") await solana(Number(a), Number(b)); else if (what === "evm") await evm(a, Number(b), Number(c)); else if (what === "rare") await rare(a, Number(b), Number(c), Number(d)); else console.log("see the header of this file");
+  if (what === "jupiter") await jupiter(Number(a)); else if (what === "solana") await solana(Number(a), Number(b)); else if (what === "evm") await evm(a, Number(b), Number(c)); else if (what === "rare") await rare(a, Number(b), Number(c), Number(d)); else console.log("see the header of this file");
 })();

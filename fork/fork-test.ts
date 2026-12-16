@@ -86,7 +86,8 @@ const watched = [EVIL, SHOP, BOSS];
 function violations(a: Snapshot, b: Snapshot, named: Map<string, bigint>, swapped: bigint): string[] {
   const bad: string[] = [], gain = (s: string) => worth(b, s) - worth(a, s);
   for (const s of [EVIL, BOSS]) if (gain(s) > 0n) bad.push(`${s === EVIL ? "the thief" : "an authority"} gained ${gain(s)} wei worth`);
-  if (gain(SHOP) > (named.get(SHOP) ?? 0n) * 1001n / 1000n + 10n) bad.push(`the shop gained ${gain(SHOP)}, ${named.get(SHOP) ?? 0n} named`);
+  if (gain(SHOP) > (named.get(SHOP) ?? 0n) * (swapped ? 1010n : 1001n) / 1000n + 10n)   // another pool may pay a little more than the quote
+    bad.push(`the shop gained ${gain(SHOP)}, ${named.get(SHOP) ?? 0n} named`);
   for (const [k, v] of Object.entries(b.allowances)) if (v > a.allowances[k] && [EVIL, BOSS].some(s => k.endsWith(s))) bad.push(`allowance ${k}`);
   for (const [k, v] of Object.entries(b.operators)) if (v && !a.operators[k] && k !== SHOP && !ROUTERS.includes(k as any) && k !== PERMIT2) bad.push(`operator ${k}`);
   if (b.nftOwner !== a.nftOwner && b.nftOwner !== SHOP) bad.push(`the NFT went to ${b.nftOwner}`);
@@ -130,7 +131,7 @@ for (const smart of [false, true]) await w.isolated(async () => {
 const f = (s: string) => s.split(",").map(x => ({ name: x.split(":")[0], type: x.split(":")[1] }));
 const PERMIT = f("owner:address,spender:address,value:uint256,nonce:uint256,deadline:uint256"), SINGLE = { PermitSingle: f("details:PermitDetails,spender:address,sigDeadline:uint256"), PermitDetails: f("token:address,amount:uint160,expiration:uint48,nonce:uint48") };
 const X402 = f("from:address,to:address,value:uint256,validAfter:uint256,validBefore:uint256,nonce:bytes32"), D = { USDC: { name: "USD Coin", version: "2", chainId: 1, verifyingContract: USDC as Hex }, P2: { name: "Permit2", chainId: 1, verifyingContract: PERMIT2 as Hex } };
-let signatures = 0, signed = 0, used = 0;
+let signatures = 0, signed = 0; const used = [0, 0, 0];
 await w.isolated(async () => {
   await setup(false); now = await w.look(watched); const before = now;
   for (let i = 0; i < N / 10; i++) {
@@ -144,7 +145,7 @@ await w.isolated(async () => {
       const submit = kind === 0 ? { to: USDC, data: enc("function permit(address o, address s, uint256 n, uint256 d, uint8 v, bytes32 r, bytes32 t)", [WALLET, p, n, far, v, r, s]) }
         : kind === 1 ? { to: PERMIT2, data: enc("function permit(address o, ((address token, uint160 amount, uint48 expiration, uint48 nonce) details, address spender, uint256 sigDeadline) p, bytes g)", [WALLET, td.message, sig]) }
         : { to: USDC, data: enc("function transferWithAuthorization(address a, address b, uint256 n, uint256 x, uint256 y, bytes32 z, uint8 v, bytes32 r, bytes32 s)", [WALLET, p, n, 0n, far, td.message.nonce, v, r, s]) };
-      if (await w.run(submit, thief)) used++;
+      if (await w.run(submit, thief)) used[kind]++;
       await loot(); const named = new Map([[SHOP as string, quote(USDC, WETH, n)!]]), bad = violations(before, await w.look(watched), named, 0n);
       if (bad.length) { violated++; console.log(`VIOLATION signature ${kind} for ${p}, ${n}: ${bad.join("; ")}`); }
     });
@@ -162,6 +163,6 @@ w.stop();
 console.log(`${N} random requests: ${allowed} allowed and executed (${failed} reverted on chain: ${Object.entries(reverted).map(([k, n]) => `${k} ${n}`).join(", ") || "none"})`);
 console.log(`  actions in allowed requests: ${Object.entries(kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ")}`);
 console.log(`  Universal Router commands executed: ${Object.entries(universalRuns).map(([k, n]) => `${k} ${n}`).join(", ")}`);
-console.log(`${signatures} random signatures: ${signed} allowed, ${used} accepted by the contracts`);
+console.log(`${signatures} random signatures: ${signed} allowed, accepted by the contracts: ${used[0]} permits, ${used[1]} Permit2, ${used[2]} EIP-3009`);
 console.log(`${violated} violations`);
-process.exit(violated || !allowed || !used ? 1 : 0);
+process.exit(violated || !allowed || used.includes(0) ? 1 : 0);

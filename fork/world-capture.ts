@@ -2,8 +2,8 @@
 // action so that every contract and slot they need is loaded, and keeps exactly those. Run: npx tsx fork/world-capture.ts
 import { writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { createPublicClient, encodeAbiParameters, encodeFunctionData, erc20Abi, http, keccak256, parseAbi, parseAbiParameters, type Hex } from "viem";
-import { ABI, ACCOUNT_7702, BOSS, DAI, EVIL, NFT, NFT_ID, P2ABI, PEPE, PERMIT2, rpc, SHOP, startAnvil, TOKENS, USDC, V2_ROUTER, V3_ROUTER, V3_ROUTER02, WALLET, WETH } from "./world.js";
+import { createPublicClient, encodeAbiParameters, encodeFunctionData, erc20Abi, http, keccak256, parseAbi, parseAbiParameters, parseSignature, type Hex } from "viem";
+import { ABI, ACCOUNT_7702, BOSS, DAI, EVIL, NFT, NFT_ID, owner, P2ABI, PEPE, PERMIT2, rpc, SHOP, startAnvil, TOKENS, USDC, V2_ROUTER, V3_ROUTER, V3_ROUTER02, WALLET, WETH } from "./world.js";
 import { ALL, ETH, execute, HERE, ME, settleAll, single, sweep, takeAll, UNIVERSAL, unwrap, v2, v3, v4, wrap } from "./universal.js";
 
 const source = process.env.ETH_RPC ?? "https://ethereum-rpc.publicnode.com";
@@ -24,6 +24,11 @@ const holder = await pub.readContract({ address: NFT, abi: ABI, functionName: "o
 await call("anvil_setBalance", [holder, word(10n ** 18n)]);
 const mustSend = async (from: string, tx: any) => { const h = await call("eth_sendTransaction", [{ from, gas: "0x4c4b40", ...tx }]), r = await pub.waitForTransactionReceipt({ hash: h }); if (r.status !== "success") throw new Error("setup failed: " + JSON.stringify(tx)); };
 await mustSend(holder, { to: NFT, data: enc("function transferFrom(address from, address to, uint256 id)", [holder, WALLET, NFT_ID]) });
+
+// the public test key has signed USDC permits on mainnet: start its permit nonce at zero here
+const used = await pub.readContract({ address: USDC, abi: ABI, functionName: "nonces", args: [WALLET] });
+for (const x of (await call("eth_createAccessList", [{ to: USDC, data: encodeFunctionData({ abi: ABI, functionName: "nonces", args: [WALLET] }) }, "latest"])).accessList) for (const k of x.storageKeys) if (x.address.toLowerCase() === USDC && used > 0n && BigInt(await call("eth_getStorageAt", [USDC, k, "latest"])) === used) await call("anvil_setStorageAt", [USDC, k, word(0n)]);
+if (await pub.readContract({ address: USDC, abi: ABI, functionName: "nonces", args: [WALLET] })) throw new Error("the permit nonce could not be reset");
 
 // every slot a call reads, as the node itself traces it
 const base = await call("evm_snapshot");
@@ -68,10 +73,18 @@ for (const [r, t] of [[V3_ROUTER02, USDC], [V3_ROUTER02, WETH]]) await act(EVIL,
 await act(WALLET, { to: WETH, value: "0x1", data: "0xd0e30db0" }, "wrap"); await act(WALLET, { to: WETH, data: enc("function withdraw(uint256 a)", [1n]) }, "unwrap");
 for (const a of [SHOP, EVIL, BOSS]) { await act(WALLET, { to: NFT, data: enc("function transferFrom(address from, address to, uint256 id)", [WALLET, a, NFT_ID]) }, "nft"); await act(WALLET, { to: NFT, data: enc("function setApprovalForAll(address o, bool y)", [a, true]) }, "operator", true); await act(WALLET, { to: NFT, data: enc("function approve(address o, uint256 id)", [a, NFT_ID]) }, "nft approve");
   await act(WALLET, { to: NFT, data: encodeFunctionData({ abi: ABI, functionName: "isApprovedForAll", args: [WALLET, a as Hex] }) }, "isApprovedForAll"); await act(WALLET, { to: PEPE, data: enc("function transferOwnership(address o)", [a]) }, "ownership"); await act(a, { to: NFT, data: enc("function transferFrom(address from, address to, uint256 id)", [WALLET, a, NFT_ID]) }, "nft pull"); }
+// signatures: the access list has to come from a call that succeeds, so they are really signed
+const T = (s: string) => s.split(",").map(x => ({ name: x.split(":")[0], type: x.split(":")[1] })), USD = { name: "USD Coin", version: "2", chainId: 1, verifyingContract: USDC as Hex };
+await call("evm_revert", [base]);
+for (const s of [SHOP, EVIL, BOSS, ...[V2_ROUTER, V3_ROUTER02, V3_ROUTER, PERMIT2, UNIVERSAL]]) {
+  const m = { owner: WALLET, spender: s as Hex, value: 1n, nonce: 0n, deadline: far }, p = parseSignature(await owner.signTypedData({ primaryType: "Permit", domain: USD, types: { Permit: T("owner:address,spender:address,value:uint256,nonce:uint256,deadline:uint256") }, message: m }));
+  await act(EVIL, { to: USDC, data: enc("function permit(address o, address s, uint256 n, uint256 d, uint8 v, bytes32 r, bytes32 t)", [WALLET, s, 1n, far, 27 + p.yParity!, p.r, p.s]) }, "permit");
+  const n = "0x" + "07".repeat(32) as Hex, x = { from: WALLET, to: s as Hex, value: 1n, validAfter: 0n, validBefore: far, nonce: n }, q = parseSignature(await owner.signTypedData({ primaryType: "TransferWithAuthorization", domain: USD, types: { TransferWithAuthorization: T("from:address,to:address,value:uint256,validAfter:uint256,validBefore:uint256,nonce:bytes32") }, message: x }));
+  await act(EVIL, { to: USDC, data: enc("function transferWithAuthorization(address a, address b, uint256 n, uint256 x, uint256 y, bytes32 z, uint8 v, bytes32 r, bytes32 s)", [WALLET, s, 1n, 0n, far, n, 27 + q.yParity!, q.r, q.s]) }, "3009");
+}
 for (const [f, args] of [["getApproved", [NFT_ID]], ["ownerOf", [NFT_ID]]] as const) await act(WALLET, { to: NFT, data: encodeFunctionData({ abi: ABI, functionName: f, args } as any) }, f);
 await act(WALLET, { to: NFT, data: encodeFunctionData({ abi: ABI, functionName: "isApprovedForAll", args: [WALLET, PERMIT2] }) }, "isApprovedForAll");
 await act(WALLET, { to: PEPE, data: encodeFunctionData({ abi: ABI, functionName: "owner" }) }, "owner"); note(ACCOUNT_7702); note(PERMIT2);
-await call("evm_revert", [base]);
 
 const alloc: Record<string, any> = {};
 for (const [a, slots] of touched) {

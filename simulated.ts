@@ -38,7 +38,7 @@ const unread = (xs: ProposedTx[]) => { const t = [...new Set(xs.filter(a => a.ki
 export function inspectSolanaSimulated(raw: string | Uint8Array, after: SolanaAfter, ctx: SolanaContext & SwapRules, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {
   const bytes = typeof raw === "string" ? raw : Uint8Array.from(raw);
   const d = inspectAll(() => {
-    const named = solanaToProposedTxs(bytes, ctx), target = unread(named), provenance = ctx.provenance, out = [...named], fee = solanaFee(bytes, ctx).amount;
+    const named = solanaToProposedTxs(bytes, ctx), target = unread(named), provenance = ctx.provenance, out = [...named], fee = solanaFee(bytes, { ...ctx, swapTokens: undefined }).amount;
     const before: Amounts = new Map([["SOL", ctx.solBalance]]), later: Amounts = new Map([["SOL", after.solBalance + fee]]), mine = (a: { owner: string }) => a.owner === ctx.wallet;
     for (const x of Object.values(ctx.tokenAccounts ?? {})) if (mine(x)) { if (x.amount == null) throw new Error(`the balance of a ${x.mint} account before the transaction is unknown`); add(before, x.mint, x.amount); }
     for (const x of Object.values(after.tokenAccounts)) if (mine(x)) add(later, x.mint, x.amount);

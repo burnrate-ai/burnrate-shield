@@ -64,21 +64,33 @@ if (d.allow) sign(d.request);                             // a private copy of w
 inspectEvmAuthorization({ address, chainId, nonce }, ctx, cfg, state);   // an EIP-7702 authorization signed on its own
 ```
 
-- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 exact-input swaps (the three standard functions, any path) and V3 single-hop swaps, WETH wrapping (set `wrappedNative`; also needed to pay a V3 swap in ETH), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
+- **EVM:** native and ERC-20/721/1155 transfers, approvals and revokes, Permit2, ownership and proxy upgrades, EIP-7702, Uniswap V2 exact-input swaps (the three standard functions, any path), V3 single-hop swaps, the Universal Router (V2, V3 and V4 swaps that reduce to one input and one output), WETH wrapping (set `wrappedNative`; also needed to pay a V3 swap in ETH), `multicall`, smart-account `execute` / `executeBatch` / ERC-7821. EIP-712: ERC-2612, DAI and Permit2 permits, EIP-3009. Any other typed data is refused.
 - **Swaps:** the router must be in `routers`, the output token in `swapTokens`, the minimum output within `maxSlippageBps` of your quote, and the input under half the balance unless you set `maxSwapFractionBps` (10001 turns the cap off). Proceeds sent to another address also count as a payment to it. Losses accumulate: the worst case each swap accepts (amount x slippage) is summed per input asset, and swaps stop at 5% of that asset per session (`maxSwapLossBps`).
 - **Routers are only spenders:** put a router in `spenders`. Transfers, swap proceeds or leftover ETH sent to a router, Permit2 or a declared token contract are refused, and so is giving one control of the wallet (EIP-7702, ownership, proxy upgrade), whatever your lists say. A wallet delegated to a Uniswap router can be swept by anyone.
 - **Request fields:** `input` is read as `data`; unknown fields are refused. Give no fee fields, or both a gas limit and a maximum price; a partial fee is refused. Declared fees are limited per transaction (`maxFee`, default 0.05 native) and per session (`maxSessionFee`, default 20% of the native balance). Fees your wallet fills in later are not seen here: cap them in the wallet.
+- **Jupiter:** `route_v2` and `shared_accounts_route_v2`, if you set `swapTokens` and `quoteOut` in the Solana context.
 - **Solana:** legacy, v0 (with lookup tables) and v1 (SIMD-0385) transactions; System, Token, Token-2022, associated-account and compute-budget programs, durable nonces, priority-fee cap per transaction and a fee budget per session. Delegating more than the account holds is refused. Creating a token account for someone else counts as paying them its rent, unless `tokenAccounts` shows it already exists.
 - **Fail-closed:** bytes that do not decode, unknown ERC-20 balances, undeclared NFT collections, unresolved lookup tables and an omitted `provenance` (even on a transaction that moves nothing) are all refused. A batch passes only if every action in it passes.
-- **Checked on real data:** `corpus/` pins real mainnet transactions with what the chain reports about their effects. `npx tsx corpus-test.ts` replays them offline and checks that nobody gained, and the wallet gave up, nothing the decoded actions do not name: 3,891 EVM and 3,055 Solana transactions read completely, 0 unexplained differences (one is explained: a token that charges a transfer fee). `npm run test:fork` runs what the Shield allows on a local chain with the real Uniswap, USDC, WETH and Permit2 contracts and lets a thief try to profit.
+- **Checked on real data:** `corpus/` pins real mainnet transactions with what the chain reports about their effects. `npx tsx corpus-test.ts` replays them offline and checks that nobody gained, and the wallet gave up, nothing the decoded actions do not name: 4,001 EVM and 3,219 Solana transactions read completely, 0 unexplained differences, 663 swaps paid at least their minimum (one exception is a token that charges a transfer fee). `npm run test:fork` runs what the Shield allows on a local chain with the real Uniswap, USDC, WETH and Permit2 contracts and lets a thief try to profit.
 
-**Limits:** Universal Router, aggregators (1inch, 0x, Jupiter), multi-hop V3 paths, V3 swaps paid out in ETH and router multicalls with ETH attached are not supported and are refused. Coverage is the main limit: the decoder reads completely 64% of successful Ethereum transactions, 9% on Solana and 7% on Base (samples in `corpus/`). Unknown programs: those need the program on the allowlist, and allowlisting a Solana program trusts it with the wallet's signature. `personal_sign` and Solana `signMessage` are judged only by the wrappers above.
+**Limits:** these are refused: aggregators other than Jupiter, V3 multi-hop and ETH payouts outside the Universal Router, Universal Router calls that pay anyone else (including interface fees), router multicalls with ETH attached, and the older Jupiter instructions. Coverage, on every successful transaction of the sampled blocks in `corpus/`: 67% on Ethereum, 10% on Solana, 7% on Base. Most of the rest are bots calling their own programs. An unknown program needs to be on your list, and listing a Solana program trusts it with the wallet's signature; judge such calls by simulation (below). `personal_sign` and Solana `signMessage` are judged only by the wrappers above.
 
 - **Calling is separate from paying:** a call the decoder cannot read is refused even when its target is an allowlisted payee, unless you also list the target in `contracts`.
 - **Approvals:** an approval or permit above the wallet's current balance is treated as unlimited. Revokes are recognised only on tokens you declared (`tokenBalances`, `nfts`; `erc20s` in the Starknet adapter).
 - **Session limits need `state`:** duplicates, velocity, swap losses and fees are tracked only if you pass the same `state` to every call.
 - **Typed data:** pass `types` too. A known permit must be declared in its standard form, with no undeclared field in the message or domain. A Permit2 witness (the terms of an order) is not decoded, so those signatures are refused unless the spender is in `witnessSpenders`.
 - **Addresses:** hex ignores case and zero padding; base58 (Solana) is compared exactly.
+
+## Judging by simulation
+
+For a call the decoder cannot read, simulate the transaction yourself and pass the result. The same rules then judge what would change:
+
+```ts
+inspectSolanaSimulated(tx, { solBalance, tokenAccounts }, ctx, cfg, state);                                   // after simulateTransaction
+inspectEvmSimulated(tx, { nativeBalance, tokenBalances, allowances, operators, nftsLost, code }, ctx, cfg, state);   // after eth_simulateV1 or a fork
+```
+
+A loss counts as a payment to the program, or as a swap if an approved token came back. The program must still be on your list: it can behave differently once it is really executed, so a simulation limits the amount and does not replace trust. With it, 98% of the sampled Solana transactions can be judged.
 
 ## NEAR, Starknet and Aptos adapters (experimental)
 
@@ -173,6 +185,8 @@ Market data provided by [CoinGecko](https://www.coingecko.com/en/api).
 npx tsx core-test.ts   # every core rule on its own
 npx tsx chains-test.ts # NEAR, Starknet and Aptos adapters
 npx tsx guard-test.ts  # wallet wrappers: no signature gets past the Shield
+npx tsx router-test.ts # Universal Router and Jupiter
+npx tsx simulated-test.ts # judging by simulated effects
 npx tsx edge-test.ts   # malformed input and exact boundaries of both decoders
 node mutate.mjs --all --min=90   # breaks every decision in the code once and checks that a test notices
 npx tsx corpus-test.ts # real transactions against their effects, offline
