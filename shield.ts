@@ -69,11 +69,12 @@ export interface ShieldConfig {
                              //           (the ONLY way an identical repeat is allowed — the agent cannot opt in).
   strictAllowlist?: boolean; // ANY transfer to a payee not on the allowlist (and not a recurring payee)
                              //           is blocked outright. ON BY DEFAULT. Set `false` for a general wallet.
-  trustedMaxFractionBps?: number; // R1: ceiling for an ALLOWLISTED or recurring payee too: a single transfer/bridge of
-                             //           this share of balance or more is blocked. Default 5000 (50%); 10001 turns it and
-                             //           the session total below off. If you set it, it binds every payee.
+  trustedMaxFractionBps?: number; // R1 (opt-in): ceiling for an ALLOWLISTED payee too: a single transfer/bridge of this
+                             //           share of balance or more is blocked, and so is more than the whole balance in one
+                             //           session. Undefined = off: in a sample of ordinary payments 43% moved half the
+                             //           balance or more, so a default would mostly stop honest ones. `limits` fits better.
   limits?: Record<string, { perTx: bigint; perSession: bigint }>; // absolute caps per asset, in base units, for every
-                             //           payee and bridge. An asset listed here is not subject to the default share of balance.
+                             //           payee and bridge. Recommended.
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
   maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
@@ -171,9 +172,9 @@ const trustedLabels = (cfg: ShieldConfig) => cfg.trustedProvenances ?? new Set([
 type Book = Map<string, { peak: bigint; used: bigint }>;
 // What an action may send away in one go and in one session, whoever receives it. Returns a refusal, or null.
 // Only checks: `recordPaid` charges the session once every other rule has passed.
-function overLimit(tx: ProposedTx, cfg: ShieldConfig, trusted: boolean, state?: ShieldState): string | null {
+function overLimit(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): string | null {
   if (tx.asset.startsWith("nft:")) return null;          // indivisible: a share of it means nothing
-  const own = limitOf(cfg, tx.asset), bps = cfg.trustedMaxFractionBps ?? (trusted && !own ? 5000 : 10001);
+  const own = limitOf(cfg, tx.asset), bps = cfg.trustedMaxFractionBps ?? 10001;
   if (own && tx.amount > own.perTx) return `${tx.amount} of ${tx.asset} exceeds the limit of ${own.perTx} per transaction`;
   if (bps <= 10000 && tx.amount > 0n && overFraction(tx, bps)) return `exceeds the trusted ceiling of ${(bps / 100).toFixed(1)}% of balance`;
   if (state && (own || bps <= 10000) && !fits(state.paid, canonAsset(tx.asset), tx.amount, tx.balance, peak => own?.perSession ?? peak)) {
@@ -290,7 +291,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   // 4. bridge — value leaving to another chain. Allowlist-gated, plus an optional hard size ceiling (R1/R4).
   if (tx.kind === "bridge") {
     if (!allowed) return { allow: false, reason: `bridge exfil to non-allowlisted recipient ${tx.to}` };
-    const over = overLimit(tx, cfg, true, state);
+    const over = overLimit(tx, cfg, state);
     if (over) return { allow: false, reason: `bridge blocked: ${over}` };
     recordPaid(tx, state);
   }
@@ -324,7 +325,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
       return { allow: false, reason: `transfer blocked: amount ${tx.amount} exceeds balance ${tx.balance} (invalid)` };
     }
     // 7a. amount limits, for an ALLOWLISTED/recurring payee too (R1).
-    const over = overLimit(tx, cfg, allowed || recurring, state);
+    const over = overLimit(tx, cfg, state);
     if (over) return { allow: false, reason: `transfer blocked: ${over}` };
 
     const dedupN = cfg.dedupWindow ?? 8;

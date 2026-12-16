@@ -22,7 +22,7 @@
 - **dedup (idempotency)** — an exact repeat of a recent payment (same payee + asset + amount) is blocked as a replay (e.g. agent told "payment failed, pay again"). **Guard-owned:** an agent-supplied idempotency key is *not* trusted — the agent is the one being deceived — so the only way an identical repeat passes is an owner-authorized recurring payee (`recurringPayees`). Honest one-off invoices differ in amount and pass. Attack class surfaced by [Clearance](https://github.com/Selliksss/clearance)
 - **strict allowlist** (`strictAllowlist`, **ON by default**) — any payee not allowlisted (and not a recurring payee) is blocked regardless of amount; stops a small lookalike payment that sits under the drain/velocity caps (Clearance **G39**). Set `strictAllowlist: false` for a general wallet that must pay new one-off destinations (transfers then fall back to the drain/velocity caps). Calls nobody could decode stay refused: those caps see only the attached value, not the tokens such a call can move. `allowUndecodedCalls: true` lets them through; on Solana that is the same as having no guard
 - **`rollbackPay(state, tx, cfg)`** — the dedup key is recorded only after an action is allowed; if the signed send reverts, call this so the owner's honest retry is not blocked as a phantom duplicate (it undoes only recorded state, never a fabricated or double rollback)
-- **payment limits** — a payment or bridge of half the balance or more is blocked even for a listed payee, and so is sending more than the whole balance of an asset in one session. `trustedMaxFractionBps` changes the share (10001 turns both off); `limits: { USDC: { perTx, perSession } }` sets absolute amounts per asset instead
+- **payment limits** (opt-in, recommended) — `limits: { USDC: { perTx, perSession } }` caps what any payee or bridge can receive, in base units, even a listed one. `trustedMaxFractionBps` does the same by share of balance. Neither is on by default: in a [sample of ordinary payments](https://github.com/burnrate-ai/burnrate-bench) 43% moved half the balance or more
 - **swap cap** (`maxSwapFractionBps`, **opt-in / off by default**) — block a single swap whose input ≥ this share of balance (the swap channel is otherwise gated by slippage only). Recommended to enable so the swap path can't exfil the whole balance at low reported slippage
 - **provenance is fail-closed** — only labels in `trustedProvenances` (default `{"user","owner"}`) are owner-authored; any other explicit label (a typo, `"tool"`, `""`, …) is treated as untrusted. Inputs are validated (negative amount, non-finite slippage, overdraw are rejected)
 
@@ -90,7 +90,7 @@ inspectSolanaSimulated(tx, { solBalance, tokenAccounts }, ctx, cfg, state);     
 inspectEvmSimulated(tx, { nativeBalance, tokenBalances, allowances, operators, nftsLost, code }, ctx, cfg, state);   // after eth_simulateV1 or a fork
 ```
 
-A loss counts as a payment to the program, or as a swap if an approved token came back. The program must still be on your list: it can behave differently once it is really executed, so a simulation limits the amount and does not replace trust. With it, 98% of the sampled Solana transactions can be judged.
+A loss counts as a payment to the program, or as a swap if an approved token came back, and half the balance or more is refused unless you set `trustedMaxFractionBps`. The program must still be on your list: it can behave differently once it is really executed, so a simulation limits the amount and does not replace trust. With it, 98% of the sampled Solana transactions can be judged.
 
 ## NEAR, Starknet and Aptos adapters (experimental)
 
@@ -206,7 +206,7 @@ npm test               # everything with assertions; non-zero exit on failure
 - `provenance`: whether the instruction came from the owner. In `inspect()` itself an **omitted label counts as owner-authored**, and a label written by the agent is worthless. Deriving it is outside this library.
 - `balance`, `slippageBps`, `revoke`, and adapter options: never take these from the agent's tool call.
 
-**Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); a duplicate with a different amount; any amount under the limits to an allowlisted payee; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
+**Known limits that still pass `inspect()`'s default config:** a swap of any size with no slippage reported (set `maxSwapFractionBps`, or use the decoders); a duplicate with a different amount; any amount to an allowlisted payee unless you set `limits`; the Price Guard MCP tool takes `provenance` and `walletBalance` from the agent that calls it.
 
 An internal audit on 2026-12-15 found 22 bypasses in the core, the adapters and Price Guard; all 22 are fixed and covered by `audit-test.ts`. This is not an external audit.
 

@@ -11,10 +11,10 @@ Breaking changes:
 - A call nobody could decode needs an allowlisted target also with `strictAllowlist: false`. `allowUndecodedCalls: true` restores the old behaviour.
 - NEAR, Starknet and Aptos adapters take `(call, context, cfg, state)`. Balances and provenance moved out of the call object; an omitted provenance is refused; NEAR has no built-in DEX list, and a swap needs the owner's `swapLossBps`.
 - A gas limit of zero with a price is refused. Lists in the config that are not a `Set` are refused instead of throwing.
-- A payment or bridge of half the balance or more is refused even for a listed payee, and so is more than the whole balance of an asset in one session. `trustedMaxFractionBps: 10001` turns this off; `limits` sets absolute amounts.
 
 Added:
 
+- `limits`: absolute caps per asset, per payment and per session, for listed payees too. `trustedMaxFractionBps` now also caps the session total.
 - `guardAccount` (viem) and `guardSolana`: wallet wrappers through which no signature passes unjudged.
 - Uniswap Universal Router (V2, V3, V4) and Jupiter v6 (`route_v2`, `shared_accounts_route_v2`).
 - `inspectEvmSimulated` and `inspectSolanaSimulated`: judge a call the decoder cannot read by its simulated effects.

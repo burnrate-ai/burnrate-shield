@@ -301,8 +301,8 @@ t("sol create shop account then pay", sol(ser(spl.createAssociatedTokenAccountId
 const wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), wAcc = (amount?: bigint) => ({ tokenAccounts: { [wsol.toBase58()]: { owner: W.toBase58(), mint: spl.NATIVE_MINT.toBase58(), amount } } });
 const closeTo = (to: PublicKey) => ser(spl.createCloseAccountInstruction(wsol, to, W));
 t("sol close wSOL account to the shop", sol(closeTo(shop), wAcc(9n * 10n ** 8n)), true);
-t("sol close a large wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), false, /trusted ceiling/);
-t("sol close a large wSOL account to the shop, ceiling off", sol(closeTo(shop), wAcc(5n * 10n ** 9n), { ...scfg(), trustedMaxFractionBps: 10001 }), true);
+t("sol close a large wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), true);
+t("sol close a large wSOL account to the shop, over the owner's ceiling", sol(closeTo(shop), wAcc(5n * 10n ** 9n), { ...scfg(), trustedMaxFractionBps: 5000 }), false, /trusted ceiling/);
 t("sol close wSOL account, amount unknown", sol(closeTo(shop), wAcc()), false);
 t("sol close unresolved account to the shop", sol(closeTo(shop)), false);
 const wrap = [spl.createAssociatedTokenAccountIdempotentInstruction(W, wsol, W, spl.NATIVE_MINT), SystemProgram.transfer({ fromPubkey: W, toPubkey: wsol, lamports: 1000 }), spl.createSyncNativeInstruction(wsol)];

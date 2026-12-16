@@ -121,22 +121,24 @@ check("a transfer of nothing from an empty wallet", go({ to: NEW, amount: 0n, ba
 
 // ---- amount limits for payees the owner trusts
 for (const kind of ["eth_transfer", "bridge"] as const) {
-  check(`${kind}: half the balance by default`, go({ kind, amount: 50n }), false, /trusted ceiling of 50.0%/); check(`${kind}: just under it`, go({ kind, amount: 49n }), true);
-  const s = newState(0n), one = (amount: bigint, balance = 100n, asset = "ETH") => go({ kind, amount, balance, asset }, cfg(), s);
+  const half = { trustedMaxFractionBps: 5000 }; check(`${kind}: the whole balance by default`, go({ kind, amount: 100n }, cfg(), newState(0n)), true);
+  check(`${kind}: at the ceiling`, go({ kind, amount: 50n }, cfg(half)), false, /trusted ceiling of 50.0%/); check(`${kind}: just under it`, go({ kind, amount: 49n }, cfg(half)), true);
+  const s = newState(0n), one = (amount: bigint, balance = 100n, asset = "ETH") => go({ kind, amount, balance, asset }, cfg(half), s);
   for (const n of [40n, 35n, 25n]) check(`${kind}: ${n} more in the session`, one(n), true);
   check(`${kind}: more than the whole balance in one session`, one(1n), false, /more than the whole balance/); equal(`${kind}: a refusal is not charged`, s.paid!.get("eth")!.used, 100n);
   check(`${kind}: a top-up raises the session total`, one(1n, 200n), true); check(`${kind}: another asset has its own total`, one(40n, 100n, "USDC"), true);
+  const free = newState(0n); for (const n of [90n, 80n]) check(`${kind}: no session total without a ceiling`, go({ kind, amount: n }, cfg(), free), true);
   const lim = cfg({ limits: { eth: { perTx: 60n, perSession: 80n } } }), l = newState(0n);
-  check(`${kind}: absolute limit replaces the default share`, go({ kind, amount: 60n }, lim, l), true); check(`${kind}: over the absolute limit`, go({ kind, amount: 61n }, lim), false, /limit of 60 per transaction/);
+  check(`${kind}: at the absolute limit`, go({ kind, amount: 60n }, lim, l), true); check(`${kind}: over the absolute limit`, go({ kind, amount: 61n }, lim), false, /limit of 60 per transaction/);
   check(`${kind}: over the session limit`, go({ kind, amount: 21n }, lim, l), false, /limit of 80 of ETH per session/); check(`${kind}: session limit used up exactly`, go({ kind, amount: 20n }, lim, l), true);
-  check(`${kind}: an asset without its own limit keeps the default`, go({ kind, asset: "USDC", amount: 50n }, lim), false, /trusted ceiling/);
+  check(`${kind}: an asset without its own limit has none`, go({ kind, asset: "USDC", amount: 99n }, lim), true);
   check(`${kind}: absolute limit and an explicit ceiling both apply`, go({ kind, amount: 30n }, { ...lim, trustedMaxFractionBps: 3000 }), false, /ceiling of 30.0%/);
 }
 check("limit named by a differently written address", go({ asset: "0xabc", amount: 5n }, cfg({ limits: { "0x0ABC": { perTx: 4n, perSession: 9n } } })), false, /per transaction/);
 check("limit binds an unlisted payee too", go({ to: NEW, amount: 5n }, open({ limits: { ETH: { perTx: 4n, perSession: 9n } } })), false, /per transaction/);
-check("the default ceiling is for trusted payees, others have their own cap", go({ to: NEW, amount: 60n }, open({ maxFractionBps: 7000 })), true);
+check("others have their own cap", go({ to: NEW, amount: 60n }, open({ maxFractionBps: 7000 })), true);
 check("an explicit ceiling binds everyone", go({ to: NEW, amount: 60n }, open({ maxFractionBps: 7000, trustedMaxFractionBps: 6000 })), false, /trusted ceiling/);
-check("an NFT is indivisible", go({ asset: "nft:0xd4:7", amount: 1n, balance: 1n }), true);
+check("an NFT is indivisible", go({ asset: "nft:0xd4:7", amount: 1n, balance: 1n }, cfg({ trustedMaxFractionBps: 5000 })), true);
 for (const v of [undefined, { perTx: 1n }, { perTx: 1, perSession: 2n }, { perSession: 1n }]) check("malformed limit", go({}, cfg({ limits: { ETH: v as any } })), false, /limits.ETH needs/);
 { const s = newState(0n), p = tx({ amount: 40n }); inspect(p, cfg(), s); go({ amount: 1n }, cfg(), s); rollbackPay(s, p, cfg()); equal("rollback returns the session total", s.paid!.get("eth")!.used, 1n); rollbackPay(s, p, cfg()); equal("once", s.paid!.get("eth")!.used, 1n); }
 { const s = newState(0n); go({ to: NEW, amount: 40n }, open(), s); check("a payment stopped by a later rule", go({ to: NEW, amount: 20n }, open(), s), false, /velocity/); equal("is not charged", s.paid!.get("eth")!.used, 40n); }

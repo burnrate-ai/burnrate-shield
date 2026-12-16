@@ -24,6 +24,8 @@ check("evm swap of most of the balance", evm(after({}, { [USDC]: 400n, [WETH]: 1
 equal("evm swap into an unapproved token is a payment", brief(evm(after({}, { [USDC]: 900n, [JUNK]: 10n ** 9n })).actions), [["erc20_transfer", APP, USDC, 100n]]);
 for (const quoteOut of [undefined, () => undefined, () => 0n]) equal("evm swap without a usable quote is a payment", brief(evm(after({}, { [USDC]: 900n, [WETH]: 1100n }), { quoteOut }).actions), [["erc20_transfer", APP, USDC, 100n]]);
 check("evm drain through a listed contract", evm(after({}, { [USDC]: 0n })), false, /trusted ceiling/);
+check("evm the owner raised the cap", evm(after({}, { [USDC]: 0n }), {}, ecfg({ trustedMaxFractionBps: 10001 })), true);
+check("evm config missing", inspectEvmSimulated({ to: APP }, after(), ectx(), undefined as any), false, /invalid shield config/);
 check("evm ETH drain through a listed contract", evm(after({ nativeBalance: 400n })), false, /trusted ceiling/);
 equal("evm ETH loss", brief(evm(after({ nativeBalance: 900n })).actions), [["eth_transfer", APP, "native", 100n]]);
 equal("evm two losses are two payments", brief(evm(after({ nativeBalance: 990n }, { [USDC]: 900n, [WETH]: 1100n })).actions), [["eth_transfer", APP, "native", 10n], ["erc20_transfer", APP, USDC, 100n]]);

@@ -14,7 +14,7 @@ With the default config, an allowed request does not
 - give an allowance, permit or delegate to anyone outside `spenders` (or `allowlist` if you do not set it),
 - give control of the wallet to anyone outside `authorities`,
 - swap into a token outside `swapTokens`, or accept more loss than the limits,
-- send half of an asset's balance or more in one payment, or more than the whole balance in one session, even to a listed payee (an NFT is one unit, so shares do not apply to it).
+- send more than `limits` or `trustedMaxFractionBps` allow, if you set them.
 
 What cannot be decoded with certainty is refused.
 
@@ -44,7 +44,7 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 - A stolen key, or a signer the agent can reach without the Shield.
 - A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet.
 - Slow loss within the limits over many sessions. Nothing is remembered once you drop `state`.
-- A wrong amount to the right payee, below the limits.
+- A wrong amount to the right payee, unless it breaks a limit you set. **There is no amount limit for listed payees by default.**
 - Tokens that charge a fee on transfer. A router checks the minimum output before the token takes its fee, so you receive less than the limit suggests. Keep such tokens out of `swapTokens`.
 - Solana rent is counted as an upper bound, so a small payment that opens an account may look larger than it is.
 - What a listed program does after the check, even if you passed a simulation of it.

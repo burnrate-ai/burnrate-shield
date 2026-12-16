@@ -14,6 +14,8 @@ export interface SwapRules {
 }
 export interface SolanaAfter { solBalance: bigint; walletOwner?: string; tokenAccounts: Record<string, { owner: string; mint: string; amount: bigint; delegate?: string | null; delegated?: bigint; closeAuthority?: string | null }> }
 export interface EvmAfter { nativeBalance: bigint; tokenBalances: Record<string, bigint>; allowances: { token: string; spender: string; amount: bigint }[]; operators: { collection: string; operator: string }[]; nftsLost: { collection: string; to: string; id: bigint }[]; code?: string }
+// Money lost through a call nobody could read is capped at half the balance unless the owner says otherwise.
+const capped = (cfg: ShieldConfig): ShieldConfig => cfg && { ...cfg, trustedMaxFractionBps: cfg.trustedMaxFractionBps ?? 5000 };
 type Amounts = Map<string, bigint>;
 const add = (m: Amounts, k: string, n: bigint) => m.set(k, (m.get(k) ?? 0n) + n);
 
@@ -55,7 +57,7 @@ export function inspectSolanaSimulated(raw: string | Uint8Array, after: SolanaAf
       if (x.delegate && x.delegate !== ctx.wallet) out.push({ kind: "spl_delegate", to: x.delegate, asset: x.mint, amount: 0n, balance: 0n, unlimited: (x.delegated ?? 0n) > x.amount, provenance });
     }
     return [...out, ...changes(before, later, named, target, "SOL", provenance, ctx)];
-  }, ctx.provenance, cfg, state, () => solanaFee(bytes, ctx));
+  }, ctx.provenance, capped(cfg), state, () => solanaFee(bytes, ctx));
   return d.allow ? { ...d, request: bytes } : d;
 }
 
@@ -73,6 +75,6 @@ export function inspectEvmSimulated(raw: EvmTx, after: EvmAfter, ctx: EvmContext
     for (const n of after.nftsLost) out.push({ kind: "erc20_transfer", to: n.to.toLowerCase(), asset: `nft:${n.collection.toLowerCase()}:${n.id}`, amount: 1n, balance: 1n, provenance });
     if (after.code != null && after.code !== "0x") out.push({ kind: "set_code", to: /^0xef0100/i.test(after.code) ? "0x" + after.code.slice(8).toLowerCase() : "new-code", asset: "account", amount: 0n, balance: 0n, provenance });
     return [...out, ...changes(before, later, named, target, "native", provenance, ctx)];
-  }, ctx.provenance, cfg, state, () => evmFee(request, ctx));
+  }, ctx.provenance, capped(cfg), state, () => evmFee(request, ctx));
   return d.allow ? { ...d, request } : d;
 }
