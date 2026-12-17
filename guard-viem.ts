@@ -28,7 +28,9 @@ export function guardAccount(account: LocalAccount, opts: GuardOptions): LocalAc
     address: account.address, publicKey: account.publicKey, source: account.source, type: "local",
     ...(account.nonceManager && { nonceManager: account.nonceManager }),
     // The caller's options (a custom `serializer`) are NOT passed on: a serializer could sign a different transaction
-    // from the one judged. The default serializer signs exactly the request the Shield returned.
+    // from the one judged. The default serializer signs exactly the request the Shield returned, also on chains whose
+    // viem definition brings its own (zkSync, Celo): only standard transaction fields are accepted, and a transaction
+    // that needs a chain's own fields or format cannot be signed through this wrapper (2026-12-17 review, N9).
     async signTransaction(tx: any) { return account.signTransaction(approved(inspectEvmTx(tx, await ctx("signTransaction"), opts.config, state))); },
     async signTypedData(td: any) { return account.signTypedData(approved(inspectEvmTypedData(td, await ctx("signTypedData"), opts.config, state))); },
     async signMessage({ message }: { message: unknown }) {

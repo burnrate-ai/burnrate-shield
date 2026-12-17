@@ -27,4 +27,6 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm ci
+      # 10,000 random transactions per mode and seed (about 3 minutes); the defaults of the script are 1,500 and one seed
       - run: npm run test:solana-vm
+        env: { BURNRATE_FUZZ: "10000", BURNRATE_SEEDS: "20261217,7,8" }

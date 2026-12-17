@@ -239,13 +239,14 @@ const freshMint = Keypair.generate().publicKey, ata = (o: PublicKey, payer = W) 
 equal("sol account created for someone else", brief(sol([ata(shopK)])), [["spl_transfer", sh, "SOL", RENT]]);
 { const a22 = (o: PublicKey) => spl.createAssociatedTokenAccountInstruction(W, spl.getAssociatedTokenAddressSync(freshMint, o, false, spl.TOKEN_2022_PROGRAM_ID), o, freshMint, spl.TOKEN_2022_PROGRAM_ID);
   equal("sol Token-2022 accounts may cost more", brief(sol([a22(shopK)])), [["spl_transfer", sh, "SOL", 2_700_000n]]);
-  equal("sol closing one returns more", sol([spl.createCloseAccountInstruction(mine, shopK, W, [], spl.TOKEN_2022_PROGRAM_ID)])[0].amount, 2_700_000n); }
+  equal("sol closing someone else's returns more", sol([spl.createCloseAccountInstruction(theirs, shopK, W, [], spl.TOKEN_2022_PROGRAM_ID)])[0].amount, 2_700_000n); }
 equal("sol old form without data", brief(sol([raw(ATA, [W, theirs, shopK, freshMint], [])], { tokenAccounts: {} })), [["spl_transfer", sh, "SOL", RENT]]);
 equal("sol own account", sol([ata(W)]).length, 0);
 equal("sol account another signer pays for", sol([ata(shopK, evil)]).length, 0);
 refuses("sol recover nested", () => sol([raw(ATA, [W, theirs, shopK, freshMint], [2])]), /unsupported associated-token/);
-{ const fresh = spl.getAssociatedTokenAddressSync(freshMint, W), out = spl.createTransferInstruction(fresh, theirs, W, 1), bal = (ix: TransactionInstruction) => sol([ix, out])[0].balance;
-  equal("sol a new account is empty, an existing one of unknown size counts as empty", [bal(ata(W)), bal(spl.createAssociatedTokenAccountIdempotentInstruction(W, fresh, W, freshMint))], [0n, 0n]);
+{ const fresh = spl.getAssociatedTokenAddressSync(freshMint, W), out = spl.createTransferInstruction(fresh, theirs, W, 1), bal = (ix: TransactionInstruction) => () => sol([ix, out]);
+  refuses("sol a new account is empty", bal(ata(W)), /exceeds balance 0/);
+  refuses("sol an existing one of unknown size counts as empty", bal(spl.createAssociatedTokenAccountIdempotentInstruction(W, fresh, W, freshMint)), /exceeds balance 0/);
   refuses("sol recover nested does not resolve an account", () => sol([out, raw(ATA, [W, fresh, W, freshMint], [2])]), /was not resolved/);
   refuses("sol nor does another program", () => sol([raw(evil, [W, fresh, W, freshMint], [0]), out]), /was not resolved/); }
 
@@ -260,17 +261,18 @@ refuses("sol unsupported token instruction", () => sol([tok([mine], [7, ...u64(7
 for (const d of [1, 16, 17, 18, 22]) equal(`sol harmless token instruction ${d}`, sol([tok([mine], [d])]).length, 0);
 equal("sol burn", brief(sol([spl.createBurnCheckedInstruction(mine, mint, W, 7, 6)])), [["spl_transfer", "burn:" + K(mint), K(mint), 7n]]);
 equal("sol authority removed", brief(sol([spl.createSetAuthorityInstruction(mine, W, spl.AuthorityType.CloseAccount, null)])), [["set_authority", "none", K(mint), 0n]]);
-const close = (a: PublicKey, to: PublicKey) => spl.createCloseAccountInstruction(a, to, W), wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), w = (amount?: bigint) => ({ tokenAccounts: { [K(wsol)]: { owner: me, mint: K(spl.NATIVE_MINT), amount } } });
+const close = (a: PublicKey, to: PublicKey) => spl.createCloseAccountInstruction(a, to, W), wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), w = (amount?: bigint) => ({ tokenAccounts: { [K(wsol)]: { owner: me, mint: K(spl.NATIVE_MINT), amount, lamports: amount == null ? undefined : RENT + amount } } });
 equal("sol close an unknown account to oneself", sol([close(evil, W)]).length, 0);
 refuses("sol close an unknown account to someone", () => sol([close(evil, shopK)]), /was not resolved/);
 refuses("sol close wSOL of unknown size", () => sol([close(wsol, shopK)], w()), /was not resolved/);
-equal("sol close an ordinary account of unknown size", sol([close(theirs, evil)]).map(x => [x.to, x.amount, x.balance]), [[K(evil), RENT, 1000n + RENT]]);
+equal("sol close an ordinary account of unknown size", sol([close(theirs, evil)]).map(x => [x.to, x.amount, x.balance]), [[K(evil), RENT, 1000n]]);
+refuses("sol close one's own account of unknown SOL to someone", () => sol([close(mine, shopK)]), /SOL in token account .* is unknown/);
 equal("sol close wSOL", sol([close(wsol, shopK)], w(50n)).map(x => [x.to, x.amount]), [[sh, RENT + 50n]]);
 equal("sol wrap the whole balance", sol([tr(wsol, 1000)], w(0n)).length, 0);
 refuses("sol wrap more", () => sol([tr(wsol, 1001)], w(0n)), /wraps more/);
 equal("sol delegate all", sol([spl.createApproveInstruction(mine, shopK, W, 100)]).map(x => x.kind), ["spl_delegate"]);
 refuses("sol delegate more", () => sol([spl.createApproveInstruction(mine, shopK, W, 101)]), /exceeds the known balance/);
-equal("sol maximum amount", sol([spl.createTransferInstruction(mine, theirs, W, (1n << 64n) - 1n)])[0].amount, (1n << 64n) - 1n);
+refuses("sol maximum amount", () => sol([spl.createTransferInstruction(mine, theirs, W, (1n << 64n) - 1n)]), /amount 18446744073709551615 exceeds balance 100 /);
 refuses("sol wallet does not sign", () => solanaToProposedTxs(ser(tr(shopK)), sc({ wallet: sh })), /not a signer/);
 
 finish();

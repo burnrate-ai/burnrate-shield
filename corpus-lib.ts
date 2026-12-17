@@ -16,7 +16,7 @@ export const solanaContext = (r: SolRecord): SolanaContext => ({
   wallet: r.keys[0], provenance: "user", solBalance: BigInt(r.pre[0]), maxPriorityFeeLamports: 1n << 62n,
   swapTokens: r.keys, quoteOut: () => HUGE,
   lookupTables: Object.fromEntries(Object.entries(r.tables).map(([k, v]) => { const a: string[] = []; for (const [i, x] of Object.entries(v)) a[Number(i)] = x; return [k, a]; })),
-  tokenAccounts: Object.fromEntries(Object.entries(r.tpre).map(([i, [owner, mint, amount]]) => [r.keys[Number(i)], { owner, mint, amount: BigInt(amount) }])),
+  tokenAccounts: Object.fromEntries(Object.entries(r.tpre).map(([i, [owner, mint, amount]]) => [r.keys[Number(i)], { owner, mint, amount: BigInt(amount), lamports: BigInt(r.pre[Number(i)]) }])),
 });
 export const ROUTERS = ["0x7a250d5630b4cf539739df2c5dacb4c659f2488d", "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", "0xe592427a0aece92de3edee1f18e0157c05861564", "0x66a9893cc07d91d95644aedd05d03f95e1dba8af"];
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";

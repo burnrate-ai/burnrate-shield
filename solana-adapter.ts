@@ -3,7 +3,7 @@
 // Programs this file does not understand become a `contract_call` to the program id (refused in strict mode unless
 // the owner allowlisted it). NOTE: allowlisting a Solana program trusts it with the wallet's signature: it can move
 // the wallet's tokens through CPI without any approval. Allowlist programs sparingly.
-import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
+import { inspectAll, UNLABELLED, type AssetNames, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 import { JUPITER, readJupiter } from "./jupiter-route.js";
 
 export interface SolanaContext {
@@ -11,8 +11,10 @@ export interface SolanaContext {
   provenance?: string;                                  // omitted = untrusted
   solBalance: bigint;                                   // lamports
   // Existing token accounts, read from RPC by the integrator. Include the payee's: an account missing here is assumed
-  // not to exist, so creating it for someone else counts as a payment of its rent.
-  tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint }>;
+  // not to exist, so creating it for someone else counts as a payment of its rent. `lamports` (getAccountInfo) is needed
+  // only to close one of the wallet's accounts to someone else: rent is a minimum, and an account can hold more SOL.
+  // `delegate` / `delegated` are read only by inspectSolanaSimulated: a delegation that was already there is not charged again.
+  tokenAccounts?: Record<string, { owner: string; mint: string; amount?: bigint; lamports?: bigint; delegate?: string | null; delegated?: bigint }>;
   lookupTables?: Record<string, string[]>;              // resolved address lookup tables used by the transaction
   // Jupiter swaps are read only if the owner lists the mints they agree to receive. wSOL counts as SOL.
   swapTokens?: string[];
@@ -151,17 +153,33 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
       known.set(ata, { owner, mint, amount: ix.data[0] === 1 ? undefined : 0n });   // an idempotent create may hit an existing account
     }
   }
-  const added = new Map<string, bigint>();              // what this transaction has already put into the wallet's own accounts
+  // SOL is ONE asset, wrapped or not, and an asset's balance is what the wallet held of it before this transaction plus what
+  // it surely gains in it (a swap's minimum output). A move between the wallet's own accounts changes neither: SOL wrapped
+  // here is not counted twice (2026-12-17 review, N2), and tokens shuffled between two accounts do not grow.
+  const assetOf = (mint: string) => WSOL.has(mint) ? "SOL" : mint;
+  const total = new Map<string, bigint>([["SOL", ctx.solBalance]]);
+  const gain = (asset: string, n: bigint) => { total.set(asset, (total.get(asset) ?? 0n) + n); };
+  for (const a of Object.values(ctx.tokenAccounts ?? {})) if (a.owner === wallet) gain(assetOf(a.mint), a.amount ?? 0n);
+  const of = (asset: string) => ({ asset, balance: total.get(asset) ?? 0n, provenance });
+  const sol = () => of("SOL");
+  // Tokens each account gained (or lost) in this transaction, for checks against what ONE account holds.
+  const added = new Map<string, bigint>();
   const credit = (a: string, n: bigint) => { added.set(a, (added.get(a) ?? 0n) + n); };
-  const sol = { asset: "SOL", balance: ctx.solBalance, provenance };
+  // Lamports of the wallet's token accounts, followed through the transaction: SOL can sit in any of them, and closing one
+  // hands ALL of it over (2026-12-17 review, N1). An upper bound; null = unknown.
+  const lam = new Map<string, bigint | null>();
+  const lamportsOf = (a: string): bigint | null => lam.has(a) ? lam.get(a)! : ctx.tokenAccounts?.[a]?.lamports ?? null;
+  const addLamports = (a: string, n: bigint | null) => { const x = lamportsOf(a); lam.set(a, x == null || n == null ? null : x + n); };
   const paySol = (from: string, to: string, amount: bigint) => {
     if (to === wallet) return;                          // inbound, or to itself
     const acct = known.get(to);
-    if (from === wallet && acct?.owner === wallet && WSOL.has(acct.mint)) {                // wrapping: still the wallet's SOL
+    if (from === wallet && acct?.owner === wallet) {    // into one of its own token accounts: still the wallet's SOL
       if (amount > ctx.solBalance) throw new Error("wraps more than the SOL balance");
-      return credit(to, amount);
+      addLamports(to, amount);
+      if (WSOL.has(acct.mint)) credit(to, amount);      // wrapping
+      return;
     }
-    out.push({ kind: "spl_transfer", to, amount, ...sol });
+    out.push({ kind: "spl_transfer", to, amount, ...sol() });
   };
   const handover = (kind: ProposedTx["kind"], to: string, asset: string) => out.push({ kind, to, asset, amount: 0n, balance: 0n, provenance });
 
@@ -177,6 +195,7 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
       if (d.length === 0 || d[0] <= 1) {                // the new account's owner can close it and keep the rent
         const owner = acc(2);
         if (acc(0) === wallet && owner !== wallet && !ctx.tokenAccounts?.[acc(1)]) rent.set(owner, (rent.get(owner) ?? 0n) + (ix.accounts[5] === TOKEN22 ? RENT22 : RENT));
+        if (!ctx.tokenAccounts?.[acc(1)] || lam.get(acc(1)) === 0n) lam.set(acc(1), null);   // new, or closed earlier: SOL in it unknown
         continue;
       }
       throw new Error("unsupported associated-token instruction");
@@ -204,21 +223,24 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
 
     if (p === TOKEN || p === TOKEN22) {
       const held = (a: string) => (known.get(a)?.amount ?? 0n) + (added.get(a) ?? 0n);
+      const asset = (a: string) => { const m = known.get(a)?.mint; return m ? assetOf(m) : a; };
       const delegate = (to: string) => {                  // same rule as an EVM approval: never more than the account holds
         const n = uint(d, 1, 8);
         if (n > held(acc(0))) throw new Error("delegated amount exceeds the known balance of the token account");
-        out.push({ kind: "spl_delegate", to, asset: asset(acc(0)), amount: n, balance: held(acc(0)), provenance });
+        out.push({ kind: "spl_delegate", to, amount: n, ...of(asset(acc(0))) });
       };
       const ownerOf = (a: string) => known.get(a)?.owner ?? a;
       const move = (src: string, dst: string, amount: bigint, mint?: string) => {
         const s = known.get(src);
         if (!s) throw new Error(`token account ${src} was not resolved`);
         if (mint && s.mint !== mint) throw new Error("mint does not match the source account");
-        const to = ownerOf(dst);
-        if (to === wallet) return credit(dst, amount);
-        out.push({ kind: "spl_transfer", to, asset: s.mint, amount, balance: held(src), provenance });
+        if (amount > held(src)) throw new Error(`amount ${amount} exceeds balance ${held(src)} of token account ${src}`);
+        const native = WSOL.has(s.mint);                  // wrapped SOL takes its lamports along
+        credit(src, -amount); credit(dst, amount);
+        if (native) { addLamports(src, -amount); addLamports(dst, amount); }
+        if (ownerOf(dst) === wallet) return;
+        out.push({ kind: "spl_transfer", to: ownerOf(dst), amount, ...of(assetOf(s.mint)) });
       };
-      const asset = (a: string) => known.get(a)?.mint ?? a;
       switch (d[0]) {
         case 3: move(acc(0), acc(1), uint(d, 1, 8)); continue;
         case 12: move(acc(0), acc(2), uint(d, 1, 8), acc(1)); continue;
@@ -227,15 +249,18 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
         case 5: out.push({ kind: "approve", to: "revoke", asset: asset(acc(0)), amount: 0n, balance: 0n, revoke: true, provenance }); continue;
         case 6: handover("set_authority", d[2] === 1 ? base58(d.subarray(3, 35)) : "none", asset(acc(0))); continue;
         case 8: case 15: move(acc(0), "burn:" + acc(1), uint(d, 1, 8), acc(1)); continue;
-        case 9: {                                                            // CloseAccount: rent (all SOL for wSOL) goes to acc(1)
-          if (acc(1) === wallet) continue;
-          const s = known.get(acc(0));
+        case 9: {                                                            // CloseAccount: ALL its lamports go to acc(1)
+          const s = known.get(acc(0)), emptied = () => { lam.set(acc(0), 0n); added.set(acc(0), -(s?.amount ?? 0n)); };
+          if (acc(1) === wallet) { emptied(); continue; }                    // back to the wallet: in its balance next time
           if (!s || (WSOL.has(s.mint) && s.amount == null)) throw new Error(`token account ${acc(0)} was not resolved`);
-          const lamports = (p === TOKEN22 ? RENT22 : RENT) + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
+          // Someone else's account: its SOL was never the wallet's; its rent (plus wSOL) is counted as before.
+          const n = s.owner === wallet ? lamportsOf(acc(0)) : (p === TOKEN22 ? RENT22 : RENT) + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
+          emptied();
           // Into another account of the wallet: the SOL lands as that account's lamports, NOT as its tokens (even a wSOL
-          // account counts them only after SyncNative). Credit nothing, so no balance looks larger than it is.
-          if (ownerOf(acc(1)) === wallet) continue;
-          out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: lamports, ...sol, balance: ctx.solBalance + lamports });
+          // account counts them only after SyncNative). It is followed there, and leaves when that account is closed.
+          if (ownerOf(acc(1)) === wallet) { addLamports(acc(1), n); continue; }
+          if (n == null) throw new Error(`the SOL in token account ${acc(0)} is unknown, and closing it hands all of it to ${ownerOf(acc(1))}: pass its lamports in tokenAccounts`);
+          out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: n, ...sol() });
           continue;
         }
         case 1: case 16: case 17: case 18: case 22: continue;                // initialize account, sync native: move nothing
@@ -253,15 +278,16 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
       if (!ctx.swapTokens!.includes(j.mintOut)) throw new Error(`swap output token ${j.mintOut} is not one the owner approved (swapTokens)`);
       const held = (src.amount ?? 0n) + (added.get(j.source) ?? 0n);
       if (j.amountIn > held) throw new Error("the Jupiter swap spends more than the known balance");
-      // wrapped just for this swap: its share is measured against all the wallet's SOL
-      const from = WSOL.has(j.mintIn) ? { ...sol, balance: ctx.solBalance + (src.amount ?? 0n) } : { asset: j.mintIn, balance: held, provenance };
-      if (dst.owner !== wallet) out.push({ kind: "spl_transfer", to: dst.owner, amount: j.amountIn, ...from }); else credit(j.destination, j.minOut);
+      const from = of(assetOf(j.mintIn));               // wrapped SOL is measured against all the wallet's SOL
+      credit(j.source, -j.amountIn);
+      if (dst.owner !== wallet) out.push({ kind: "spl_transfer", to: dst.owner, amount: j.amountIn, ...from });
+      else { credit(j.destination, j.minOut); gain(assetOf(j.mintOut), j.minOut); if (WSOL.has(j.mintOut)) lam.set(j.destination, null); }   // at least minOut arrives
       const quote = ctx.quoteOut?.(j.mintIn, j.mintOut, j.amountIn);
       if (j.minOut > 0n && (quote == null || quote <= 0n)) throw new Error("no trusted quote to judge the swap's minimum output");
       out.push({ kind: "swap", to: p, amount: j.amountIn, slippageBps: j.minOut === 0n ? 10000 : j.minOut >= quote! ? 0 : Number(((quote! - j.minOut) * 10000n + quote! - 1n) / quote!), ...from });
       continue;
     }
-    out.push({ kind: "contract_call", to: p, amount: 0n, ...sol });
+    out.push({ kind: "contract_call", to: p, amount: 0n, ...sol() });
   }
   for (const [owner, lamports] of rent) paySol(wallet, owner, lamports);
   const fee = priorityFeeOf({ instructions, priorityFee });
@@ -278,9 +304,14 @@ export function solanaFee(raw: string | Uint8Array, ctx: SolanaContext) {
   const swaps = ctx.swapTokens ? t.instructions.filter(i => i.programId === JUPITER && readJupiter(i.accounts, i.data)).length : 0;
   return { chain: "solana", amount: network + BigInt(swaps) * SWAP_EXTRAS, balance: ctx.solBalance, budget: ctx.maxSessionFeeLamports };
 }
+// The names this decoder gives assets: a `limits` key must be one of them, or it would never apply.
+export const SOLANA_NAMES: AssetNames = {
+  limitKey: k => /^sol$/i.test(k) ? null : WSOL.has(k) ? "is wrapped SOL, which counts as SOL: use 'SOL'"
+    : /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(k) ? null : "is not a mint or 'SOL', the names the Solana decoder gives assets",
+};
 // `request` is a private copy of the bytes that were judged, present only when they are allowed. Sign it.
 export function inspectSolanaTx(raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {
   const bytes = typeof raw === "string" ? raw : Uint8Array.from(raw);
-  const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => solanaFee(bytes, ctx));
+  const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => solanaFee(bytes, ctx), SOLANA_NAMES);
   return d.allow ? { ...d, request: bytes } : d;
 }

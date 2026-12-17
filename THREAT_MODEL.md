@@ -14,7 +14,7 @@ With the default config, an allowed request does not
 - give an allowance, permit or delegate to anyone outside `spenders` (or `allowlist` if you do not set it),
 - give control of the wallet to anyone outside `authorities`,
 - swap into a token outside `swapTokens`, or accept more loss than the limits,
-- send more than `limits` or `trustedMaxFractionBps` allow, if you set them (`limits` also cover approvals, permits and delegates, summed over the transaction).
+- send more than `limits` or `trustedMaxFractionBps` allow, if you set them (`limits` also cover approvals, permits and delegates, summed over the transaction, except allowances for your own `routers`, which only swaps the Shield judges can spend). Wrapped SOL counts as SOL, and WETH as `"native"` when you name it in `wrappedNative`.
 
 What cannot be decoded with certainty is refused.
 
@@ -29,9 +29,10 @@ Every field must come from a source the agent cannot write to. Leaving one out r
 | `nativeBalance`, `solBalance` | your RPC node | refused | share limits use the wrong base | `more than the balance` |
 | `tokenBalances` | your RPC node | token refused | share limits use the wrong base | `evm token of unknown balance` |
 | `tokenAccounts` (Solana) | your RPC node | source account refused; creating the payee's account counts as a payment | a payee is misread | `sol token from an unknown account` |
+| `tokenAccounts[...].lamports` (Solana) | your RPC node (`getAccountInfo`) | closing that account of the wallet to anyone but the wallet is refused | SOL hidden in the account leaves unseen | `N1 the account's lamports unknown`, `N1 SOL parked by an EARLIER transaction` |
 | `lookupTables` (Solana) | your RPC node | refused | a payee is misread | `sol table not resolved` |
 | `nfts` | your own list | collection refused | an approval of token 0 can look like a revoke | `evm approve(attacker, 0) on an NFT grants token 0` |
-| `routers`, `swapTokens` | the owner | swap refused | swaps go through an unknown contract | `evm swap on an unlisted router`, `evm swap with no swapTokens configured` |
+| `routers`, `swapTokens` | the owner | swap refused | swaps go through an unknown contract; an allowance for a listed "router" is not held to `limits` | `evm swap on an unlisted router`, `evm swap with no swapTokens configured`, `N7 an allowance for a router` |
 | simulation result | your RPC node, for the exact same bytes | refused if a balance is missing | losses look smaller than they are | `evm simulation leaves a token out`, `sol balance before unknown` |
 | `quoteOut` | a price source other than the router | swap refused | losses look smaller than they are | `evm no usable quote` |
 | `chainId` | your config | request of any chain accepted | refused | `evm wrong chain` |
@@ -42,7 +43,7 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 ## What the Shield does not protect from
 
 - A stolen key, or a signer the agent can reach without the Shield.
-- A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet.
+- A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet. A router in `routers` that lets others spend its users' allowances could spend an allowance beyond `limits`.
 - Slow loss within the limits over many sessions. Nothing is remembered once you drop `state`.
 - A wrong amount to the right payee, unless it breaks a limit you set. **There is no amount limit for listed payees by default.**
 - Tokens that charge a fee on transfer. A router checks the minimum output before the token takes its fee, so you receive less than the limit suggests. Keep such tokens out of `swapTokens`.
@@ -51,6 +52,8 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 - Small charges inside a Jupiter route: pools may open accounts at the wallet's expense. Each swap is charged 0.002 SOL to the session fee budget for this.
 - A bad deal at a fair price: the Shield compares a swap with your quote, not with your interests.
 - Fees your wallet fills in after the check (the viem wrapper sees them; a bare `inspectEvmTx` does not).
+- Chains whose transactions need their own fields or format (zkSync, Celo): the viem wrapper signs standard fields with the default serializer, and other fields are refused.
+- An asset without a `limits` key: a limit on one asset leaves the others unlimited.
 - What a Permit2 witness (an order's terms) says, if you list its spender in `witnessSpenders`.
 - Readable messages you approve in `allowMessage`.
 - The NEAR, Starknet and Aptos adapters read a description of the call, not the bytes. They are experimental.

@@ -7,7 +7,7 @@
 // read from an RPC, where the instruction came from (`provenance`), and the routers the owner uses.
 // An OMITTED provenance is treated as untrusted here (the core library treats it as owner-authored).
 import { decodeAbiParameters, decodeFunctionData, isAddress, parseAbi, parseAbiParameters, toFunctionSelector, type Hex } from "viem";
-import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
+import { inspectAll, UNLABELLED, type AssetNames, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 import { EXECUTE, readUniversalRouter } from "./universal-router.js";
 
 type Num = bigint | string | number;
@@ -449,14 +449,31 @@ export function freezeRequest(raw: EvmTx, ctx: EvmContext): EvmTx {
   return freeze({ ...rest, ...(data != null && { data }), ...(chainId != null && { chainId }) });
 }
 export const evmFee = (tx: EvmTx, ctx: EvmContext) => ({ chain: `evm:${ctx.chainId ?? ""}`, amount: checkFee(tx, ctx.maxFee ?? MAX_FEE), balance: ctx.nativeBalance, budget: ctx.maxSessionFee });
+// The names this decoder gives assets: a `limits` key must be one of them, or it would never apply. The chain's WETH is
+// the native coin in another form, so it counts against the "native" limit.
+export function evmNames(ctx: EvmContext): AssetNames {
+  const weth = ctx.wrappedNative?.toLowerCase();
+  return {
+    limitKey: k => /^native$/i.test(k) ? null : !/^0x[0-9a-fA-F]{40}$/.test(k) ? "is not a token address or 'native', the names the EVM decoder gives assets"
+      : /^0xe{40}$/i.test(k) ? "is a placeholder some APIs use for the native coin: use 'native'"
+      : k.toLowerCase() === weth ? "is the wrapped native token, which counts as 'native': use 'native'" : null,
+    limitAsset: a => weth != null && a.toLowerCase() === weth ? "native" : a,
+  };
+}
+// An allowance or permit for a router the owner chose is spent only by swaps this decoder reads and the Shield judges.
+export function markRouters(actions: ProposedTx[], ctx: EvmContext): ProposedTx[] {
+  const routers = new Set((ctx.routers ?? []).map(r => r.toLowerCase()));
+  for (const a of actions) if ((a.kind === "approve" || a.kind === "sign_permit") && routers.has(a.to.toLowerCase())) a.router = true;
+  return actions;
+}
 export function inspectEvmTx(raw: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTx> {
   let request: EvmTx = {};
-  const d = inspectAll(() => evmToProposedTxs(request = freezeRequest(raw, ctx), ctx), ctx.provenance, cfg, state, () => evmFee(request, ctx));
+  const d = inspectAll(() => markRouters(evmToProposedTxs(request = freezeRequest(raw, ctx), ctx), ctx), ctx.provenance, cfg, state, () => evmFee(request, ctx), evmNames(ctx));
   return d.allow ? { ...d, request } : d;
 }
 export function inspectEvmTypedData(raw: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTypedData> {
   let td: EvmTypedData | undefined;
-  const d = inspectAll(() => evmTypedDataToProposedTxs(td = structuredClone(raw), ctx), ctx.provenance, cfg, state);
+  const d = inspectAll(() => markRouters(evmTypedDataToProposedTxs(td = structuredClone(raw), ctx), ctx), ctx.provenance, cfg, state, undefined, evmNames(ctx));
   return d.allow ? { ...d, request: freeze(td) } : d;
 }
 // Signing an EIP-7702 authorization on its own. Anyone who holds the signature can put it into a transaction, so it is
@@ -468,6 +485,6 @@ export function inspectEvmAuthorization(raw: EvmAuthorization, ctx: EvmContext, 
     auth = { address: same(raw.address, raw.contractAddress, "address and contractAddress", v => String(v).toLowerCase()), chainId: raw.chainId, nonce: raw.nonce };
     if (auth.chainId == null) throw new Refuse("the authorization names no chain");
     return evmToProposedTxs({ to: ctx.wallet, authorizationList: [auth] }, ctx);
-  }, ctx.provenance, cfg, state);
+  }, ctx.provenance, cfg, state, undefined, evmNames(ctx));
   return d.allow ? { ...d, request: freeze(auth) } : d;
 }

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1 (2026-12-17)
+
+Security fixes from a re-score of 0.3.0. **Upgrade if you use Solana with `strictAllowlist: false` or with SOL limits, or judge by simulation.**
+
+Fixed:
+
+- Solana: SOL could leave unseen through the wallet's own token accounts. Wrapped into the wSOL account, closed into another empty token account of the wallet and that one closed to a stranger, 19.9 of 20 SOL left while the Shield saw 0.002 SOL; this passed the general mode and the absolute `limits` in strict mode alike (N1). The decoder now follows the lamports of every token account of the wallet through the transaction, and closing one to anyone but the wallet itself hands over all of them, as read from `tokenAccounts[...].lamports` (new field) plus what the transaction put there. **Closing one of the wallet's token accounts to someone else is refused unless its `lamports` are given.**
+- Solana: SOL wrapped in the same transaction was counted in the balance twice, so wrapping 19.9 SOL and closing the wSOL account to a stranger looked like 49.9% (N2). A balance is now what the wallet held before the transaction (SOL plus the wSOL in its listed accounts) plus what it surely gains in it (a swap's minimum output); moves between its own accounts change nothing. Tokens moved back and forth between two own accounts no longer grow either, and an account cannot send more than it holds.
+- Solana: wrapped SOL is SOL. wSOL transfers, delegations and closes are named `"SOL"`, so the `"SOL"` limit and the share of balance cover them; a limit keyed by the wSOL mint is refused.
+- A `limits` key of the right shape for another chain (`native` on Solana, `SOL` or the `0xEeee…` placeholder on EVM, `usdc.e`) is refused per decoder instead of never applying (N4). On EVM the chain's WETH (`wrappedNative`) counts against the `"native"` limit.
+- Judging by simulation: a delegation or approval named in the transaction was subtracted from the loss the unread program caused, so a listed program could take 100% instead of 50% (N5, new in 0.3.0). Only actions that move money explain a loss now. A delegation that appears in the simulated state counts against `limits` with its amount, unless the context shows it existed before (N8).
+- `requireAmountChoice` (the wallet wrappers) no longer accepts `limits: {}` or `trustedMaxFractionBps: 10000`, which limit nothing (N6).
+
+Changed:
+
+- Two identical payments in one transaction are no longer refused as a duplicate of each other; a later transaction repeating one still is (N7).
+- An approval or Permit2 signature for a router in `EvmContext.routers` does not count against `limits`: the router spends it only in swaps the Shield judges. Before, the payment limit capped the size of a swap, and renewed allowances used up the session limit (N7). Allowances for any other spender still count.
+- `npm run test:solana-vm` runs two modes (a general wallet, and strict with `limits`, where strangers must get nothing and the listed shop no more than the limits per transaction and per session), several seeds (`BURNRATE_SEEDS`), and the re-score's attack cases executed on the VM. CI runs 10,000 random transactions per seed and mode with 3 seeds. Against 0.3.0 (10,000 per mode, one seed) it finds 26 violations of six kinds: the two closes above; an own account closed with SOL parked in it by an earlier transaction; a wSOL account closed with SOL wrapped earlier but not synced; wrapping and closing in one transaction; wSOL paid as tokens outside the SOL limit; and SOL and wSOL charged to separate session limits. Against 0.3.1, 30,000 per mode with each of 3 seeds: none.
+
+Not changed, documented: the viem wrapper signs standard transaction fields with viem's default serializer, so a chain that needs its own fields or format (zkSync, Celo) cannot be signed through it (N9).
+
 ## 0.3.0 (2026-12-17)
 
 Security fixes from a second internal review. **Upgrade if you use Solana, the viem wrapper or `limits`.**

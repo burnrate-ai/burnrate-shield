@@ -6,7 +6,7 @@ import { newState } from "./shield.js";
 import * as U from "./fork/universal.js";
 import { encodeAbiParameters, parseAbiParameters } from "viem";
 import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
-import { createTransferInstruction, NATIVE_MINT, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { createCloseAccountInstruction, createTransferInstruction, NATIVE_MINT, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { JUPITER } from "./jupiter-route.js";
 import { inspectSolanaTx, solanaToProposedTxs, type SolanaContext } from "./solana-adapter.js";
 import { check, equal, finish } from "./test-util.js";
@@ -122,6 +122,8 @@ equal("jup another program with the same data", sol([Object.assign(route(body(10
 const wrapIt = SystemProgram.transfer({ fromPubkey: W, toPubkey: wsol, lamports: 300 });
 equal("jup wrapped SOL is measured against all the SOL", sol([wrapIt, route(body(310, 1000), { src: wsol, a: WSOL })]), [["swap", JUPITER, "SOL", 310n, 1010n, 100]]);
 stop("jup more wrapped SOL than there is", [wrapIt, route(body(311, 1000), { src: wsol, a: WSOL })], /more than the known balance/);
-equal("jup tokens transferred in first can be swapped", (() => { const second = K(); return sol([createTransferInstruction(srcA, second, W, 50), route(body(50, 1000), { src: second })], { tokenAccounts: { ...sctx().tokenAccounts, [b58(second)]: { owner: me, mint: b58(mintA) } } })[0][4]; })(), 50n);
+equal("jup tokens transferred in first can be swapped; the share is of all the wallet holds", (() => { const second = K(); return sol([createTransferInstruction(srcA, second, W, 50), route(body(50, 1000), { src: second })], { tokenAccounts: { ...sctx().tokenAccounts, [b58(second)]: { owner: me, mint: b58(mintA) } } })[0][4]; })(), 500n);
+stop("jup SOL a swap paid into the wSOL account is not known, so that account cannot be closed to someone", [route(body(100, 1000), { dst: wsol, b: WSOL }), createCloseAccountInstruction(wsol, shop, W)], /SOL in token account .* is unknown/,
+  { tokenAccounts: { ...sctx().tokenAccounts, [b58(wsol)]: { owner: me, mint: b58(WSOL), amount: 10n, lamports: 2_039_290n } } });
 equal("jup proceeds can be passed on up to the guaranteed minimum", sol([route(body(100, 1000)), createTransferInstruction(dstB, dstShop, W, 990)])[1].slice(0, 5), ["spl_transfer", b58(shop), b58(mintB), 990n, 990n]);
 finish();

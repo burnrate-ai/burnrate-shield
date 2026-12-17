@@ -26,7 +26,7 @@
   {
     "file": "simulated.ts",
     "op": "> to >=",
-    "code": "a.amount > 0n && a.kind",
+    "code": "a.amount > 0n && MOVES",
     "why": "Subtracting zero changes nothing."
   },
   {
@@ -107,5 +107,11 @@
     "op": "> to >=",
     "code": "least > sure ? least : sure",
     "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "shield.ts",
+    "op": "> to >=",
+    "code": "!tx.router && tx.amount > 0n",
+    "why": "A grant of zero is never over a limit and charges zero to the session."
   }
 ]

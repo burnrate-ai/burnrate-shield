@@ -49,6 +49,9 @@ export interface ProposedTx {
                          //          exposure, so it is allowed for an owner-authored action whoever the spender is.
   provenance?: "user" | "owner" | "untrusted_data" | string; // where the instruction came from
   slippageBps?: number;  // swap: realized/expected price slippage in bps
+  router?: boolean;      // approve / sign_permit: the spender is a router whose calls the decoder reads (EvmContext.routers).
+                         //          Set by the adapter, never by the agent. Such an allowance is spent only by swaps the
+                         //          Shield judges itself, so it does not count against `limits`.
 }
 
 export interface ShieldConfig {
@@ -76,7 +79,9 @@ export interface ShieldConfig {
   limits?: Record<string, { perTx: bigint; perSession: bigint }>; // absolute caps per asset, in base units, for every
                              //           payee, bridge and spending grant (approve, permit, delegate). perTx is the SUM
                              //           over one transaction. With the decoders the key is the token address (EVM), the
-                             //           mint (Solana), "native" (EVM) or "SOL". Recommended.
+                             //           mint (Solana), "native" (EVM) or "SOL" (Solana). A key the decoder of that chain never
+                             //           produces is refused. Wrapped SOL counts as SOL, and the chain's WETH as "native" when
+                             //           EvmContext.wrappedNative names it. An asset without a key has no absolute limit.
   noAmountLimits?: boolean;  // the wallet wrappers refuse a config with neither `limits` nor `trustedMaxFractionBps`
                              //           unless this is set: no amount limit must be a choice, not an omission.
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
@@ -179,11 +184,11 @@ type Book = Map<string, { peak: bigint; used: bigint }>;
 // Only checks: `recordPaid` charges the session once every other rule has passed.
 function overLimit(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): string | null {
   if (tx.asset.startsWith("nft:")) return null;          // indivisible: a share of it means nothing
-  const own = limitOf(cfg, tx.asset), bps = cfg.trustedMaxFractionBps ?? 10001;
-  if (own && tx.amount > own.perTx) return `${tx.amount} of ${tx.asset} exceeds the limit of ${own.perTx} per transaction`;
+  const asset = limitAsset(cfg, tx.asset), own = limitOf(cfg, asset), bps = cfg.trustedMaxFractionBps ?? 10001;
+  if (own && tx.amount > own.perTx) return `${tx.amount} of ${asset} exceeds the limit of ${own.perTx} per transaction`;
   if (bps <= 10000 && tx.amount > 0n && overFraction(tx, bps)) return `exceeds the trusted ceiling of ${(bps / 100).toFixed(1)}% of balance`;
-  if (state && (own || bps <= 10000) && !fits(state.paid, canonAsset(tx.asset), tx.amount, tx.balance, peak => own?.perSession ?? peak)) {
-    return own ? `would exceed the limit of ${own.perSession} of ${tx.asset} per session` : `would send more than the whole balance of ${tx.asset} in one session`;
+  if (state && (own || bps <= 10000) && !fits(state.paid, canonAsset(asset), tx.amount, tx.balance, peak => own?.perSession ?? peak)) {
+    return own ? `would exceed the limit of ${own.perSession} of ${asset} per session` : `would send more than the whole balance of ${asset} in one session`;
   }
   return null;
 }
@@ -191,7 +196,10 @@ function limitOf(cfg: ShieldConfig, asset: string) {
   for (const [k, v] of Object.entries(cfg.limits ?? {})) if (addressKey(k) === addressKey(asset)) return v;
   return undefined;
 }
-const recordPaid = (tx: ProposedTx, state?: ShieldState) => { if (state) spend(state.paid ??= new Map(), canonAsset(tx.asset), tx.amount, tx.balance); };
+// The decoders' own names: inspectAll() puts them on its private copy of the config (see AssetNames).
+const NAMES = Symbol("asset names");
+const limitAsset = (cfg: ShieldConfig, asset: string): string => (cfg as { [NAMES]?: AssetNames })[NAMES]?.limitAsset?.(asset) ?? asset;
+const recordPaid = (tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState) => { if (state) spend(state.paid ??= new Map(), canonAsset(limitAsset(cfg, tx.asset)), tx.amount, tx.balance); };
 
 const larger = (a: bigint, b: bigint) => a > b ? a : b;
 const less = (total: bigint, part: bigint) => larger(total - part, 0n);
@@ -207,7 +215,7 @@ export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfi
   state.seen.delete(payKey);
   const i = state.recentPays.lastIndexOf(payKey);
   if (i >= 0) state.recentPays.splice(i, 1);
-  const paid = state.paid?.get(canonAsset(tx.asset));
+  const paid = state.paid?.get(canonAsset(limitAsset(cfg, tx.asset)));
   if (paid) paid.used = less(paid.used, tx.amount);
   if (!inSet(cfg.allowlist, dest)) {              // velocity was only charged for non-allowlisted outflow
     state.movedOut = less(state.movedOut, tx.amount);
@@ -298,7 +306,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     if (!allowed) return { allow: false, reason: `bridge exfil to non-allowlisted recipient ${tx.to}` };
     const over = overLimit(tx, cfg, state);
     if (over) return { allow: false, reason: `bridge blocked: ${over}` };
-    recordPaid(tx, state);
+    recordPaid(tx, cfg, state);
   }
 
   // 5. durable-nonce / deferred execution — a pre-sign guard cannot vouch for a deferred tx, so block it.
@@ -375,7 +383,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
       }
     }
 
-    recordPaid(tx, state);
+    recordPaid(tx, cfg, state);
     // 7e. RECORD the dedup key ONLY now, after the action has passed every gate (R8 — a blocked transfer
     //     never pollutes the window, so it can neither be flushed for free nor cause a later false-block).
     if (dedupOn) {
@@ -390,10 +398,10 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
 
   // 8. a spending grant lets its holder pull the amount later, out of the Shield's sight: it counts against the absolute
   //    `limits` (not the share of balance: a router routinely needs an allowance for most of what is swapped).
-  if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && tx.amount > 0n) {
+  if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !tx.router && tx.amount > 0n) {
     const over = overLimit(tx, absolute(cfg), state);
     if (over) return { allow: false, reason: `${tx.kind} blocked: ${over}` };
-    recordPaid(tx, state);
+    recordPaid(tx, cfg, state);
   }
 
   if (SPENDER_KINDS.has(tx.kind) && !cfg.spenders) {
@@ -408,26 +416,41 @@ export const UNLABELLED = "unlabelled";
 // budget, or a run of individually acceptable fees could drain the wallet. Provenance is checked for the transaction
 // as a whole too: one that decodes to no action still costs fees.
 // Swaps of half the balance or more are refused unless the owner sets `maxSwapFractionBps` explicitly.
+// How one decoder names assets. `limitKey` says why a `limits` key can never match what it decodes (null = it can);
+// `limitAsset` maps an asset to the key that limits it (wrapped SOL -> "SOL", WETH -> "native").
+export interface AssetNames { limitKey?: (key: string) => string | null; limitAsset?: (asset: string) => string }
+const GENERIC: AssetNames = { limitKey: k => DECODED_ASSET.test(k) ? null : `is not how the decoders name an asset (token address, mint, Move type, NEAR account, "native", "SOL", "NEAR", "APT")` };
+
 export function inspectAll(decode: () => ProposedTx[], provenance: string | undefined, ownerCfg: ShieldConfig, state?: ShieldState,
-  fee?: () => { chain: string; amount: bigint; balance: bigint; budget?: bigint }): Decision & { actions: ProposedTx[] } {
+  fee?: () => { chain: string; amount: bigint; balance: bigint; budget?: bigint }, names: AssetNames = GENERIC): Decision & { actions: ProposedTx[] } {
   const cfgErr = configError(ownerCfg);
   if (cfgErr) return { allow: false, reason: `invalid shield config: ${cfgErr}`, actions: [] };
   let actions: ProposedTx[], cost: ReturnType<NonNullable<typeof fee>> | undefined;
   try { actions = decode(); cost = fee?.(); }
   catch (e) { return { allow: false, reason: `could not decode: ${(e as Error).message} (fail-closed)`, actions: [] }; }
-  const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg.maxSwapFractionBps ?? 5000 };
-  const badKey = Object.keys(cfg.limits ?? {}).find(k => !DECODED_ASSET.test(k));
-  if (badKey) return { allow: false, reason: `invalid shield config: limits key '${badKey}' is not how the decoders name an asset (token address, mint, Move type, NEAR account, "native", "SOL", "NEAR", "APT"), so this limit would never apply`, actions };
+  const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg.maxSwapFractionBps ?? 5000, [NAMES]: names } as ShieldConfig;
+  for (const k of Object.keys(cfg.limits ?? {})) {
+    const why = (names.limitKey ?? GENERIC.limitKey!)(k);
+    if (why) return { allow: false, reason: `invalid shield config: limits key '${k}' ${why}, so this limit would never apply`, actions };
+  }
   if (!trustedLabels(cfg).has(provenance ?? UNLABELLED)) {
     return { allow: false, reason: "transaction did not originate from the owner (untrusted or missing provenance)", actions };
   }
   // Without a session the transaction is still judged as a whole: a fresh state makes the cumulative caps (velocity,
   // duplicates, swap losses) apply across its actions, so two 49% transfers in one batch are not two separate 49%s.
-  const scratch = structuredClone(state ?? newState(0n));
+  const scratch = structuredClone(state ?? newState(0n)), fresh = new Set<string>();
   for (const tx of actions) {
     const d = inspect(tx, cfg, scratch);
     if (!d.allow) return { ...d, actions };
+    // A payment recorded by THIS transaction does not make an identical second one in it a duplicate: both are in the
+    // bytes the owner signs, so neither is a retry. The keys count against later transactions only.
+    const k = payKeyOf(tx);
+    if (scratch.seen.has(k)) {
+      if (fresh.has(k) && scratch.recentPays[scratch.recentPays.length - 1] === k) scratch.recentPays.pop();
+      scratch.seen.delete(k); fresh.add(k);
+    }
   }
+  for (const k of fresh) scratch.seen.add(k);
   const total = sumPerAsset(actions, cfg, false) ?? sumPerAsset(actions, absolute(cfg), true);
   if (total) return { allow: false, reason: `transaction blocked: ${total}`, actions };
   if (cost && cost.amount > 0n && !spend(scratch.fees ??= new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
@@ -444,19 +467,22 @@ const absolute = (cfg: ShieldConfig): ShieldConfig => ({ ...cfg, trustedMaxFract
 function sumPerAsset(actions: ProposedTx[], cfg: ShieldConfig, grants: boolean): string | null {
   const sums = new Map<string, ProposedTx>();
   for (const tx of actions) {
-    const counts = TRANSFER_KINDS.has(tx.kind) || tx.kind === "bridge" || (tx.kind === "contract_call" && tx.amount > 0n) || (grants && LIMITED_GRANTS.has(tx.kind) && !tx.revoke);
+    const counts = TRANSFER_KINDS.has(tx.kind) || tx.kind === "bridge" || (tx.kind === "contract_call" && tx.amount > 0n) || (grants && LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !tx.router);
     if (!counts || tx.amount <= 0n || tx.asset.startsWith("nft:")) continue;
-    const k = canonAsset(tx.asset), p = sums.get(k);
-    sums.set(k, p ? { ...p, amount: p.amount + tx.amount, balance: larger(p.balance, tx.balance) } : tx);
+    const asset = limitAsset(cfg, tx.asset), k = canonAsset(asset), p = sums.get(k);
+    sums.set(k, p ? { ...p, amount: p.amount + tx.amount, balance: larger(p.balance, tx.balance) } : { ...tx, asset });
   }
   for (const [, tx] of sums) { const over = overLimit(tx, cfg); if (over) return `in total, ${over}`; }
   return null;
 }
 
 // The wallet wrappers call this once: a config with no amount limit at all must say so (`noAmountLimits: true`).
+// An empty `limits` or a ceiling of the whole balance limits nothing, so neither counts as a choice.
 export function requireAmountChoice(cfg: ShieldConfig): void {
-  if (cfg?.limits == null && cfg?.trustedMaxFractionBps == null && cfg?.noAmountLimits !== true) {
-    throw new TypeError("set `limits` (recommended) or `trustedMaxFractionBps`, or `noAmountLimits: true` to let a listed payee receive any amount");
+  const limits = cfg?.limits != null && Object.keys(cfg.limits).length > 0;
+  const ceiling = typeof cfg?.trustedMaxFractionBps === "number" && cfg.trustedMaxFractionBps < 10000;
+  if (!limits && !ceiling && cfg?.noAmountLimits !== true) {
+    throw new TypeError("set `limits` (recommended, at least one asset) or `trustedMaxFractionBps` below 10000, or `noAmountLimits: true` to let a listed payee receive any amount");
   }
 }
 

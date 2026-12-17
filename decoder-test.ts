@@ -298,7 +298,7 @@ t("sol token to shop's account", sol(ser(spl.createTransferCheckedInstruction(mi
 t("sol token to attacker's account", sol(ser(spl.createTransferCheckedInstruction(mine, mint, ata(evil), W, 10, 6))), false);
 t("sol token from an unresolved account", sol(ser(spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: {} }), false);
 t("sol create shop account then pay", sol(ser(spl.createAssociatedTokenAccountIdempotentInstruction(W, ata(shop), shop, mint), spl.createTransferInstruction(mine, ata(shop), W, 10)), { tokenAccounts: { [mine.toBase58()]: { owner: W.toBase58(), mint: mint.toBase58(), amount: 1000n } } }), true);
-const wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), wAcc = (amount?: bigint) => ({ tokenAccounts: { [wsol.toBase58()]: { owner: W.toBase58(), mint: spl.NATIVE_MINT.toBase58(), amount } } });
+const wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), wAcc = (amount?: bigint) => ({ tokenAccounts: { [wsol.toBase58()]: { owner: W.toBase58(), mint: spl.NATIVE_MINT.toBase58(), amount, lamports: amount == null ? undefined : 2_039_280n + amount } } });
 const closeTo = (to: PublicKey) => ser(spl.createCloseAccountInstruction(wsol, to, W));
 t("sol close wSOL account to the shop", sol(closeTo(shop), wAcc(9n * 10n ** 8n)), true);
 t("sol close a large wSOL account to the shop", sol(closeTo(shop), wAcc(5n * 10n ** 9n)), true);
@@ -316,7 +316,8 @@ const acct = (k: PublicKey, owner: PublicKey, m: PublicKey, amount?: bigint) => 
 const sendTo = (to: PublicKey, lamports = 1000, from = W) => SystemProgram.transfer({ fromPubkey: from, toPubkey: to, lamports }), loose = { ...scfg(), strictAllowlist: false };
 t("sol close a Token-2022 wSOL account to the attacker, strict off", sol(ser(spl.createCloseAccountInstruction(w22, evil, W, [], spl.TOKEN_2022_PROGRAM_ID)), acct(w22, W, spl.NATIVE_MINT_2022, 5n * 10n ** 9n), loose), false);
 t("sol wrap into Token-2022 wSOL", sol(ser(sendTo(w22)), acct(w22, W, spl.NATIVE_MINT_2022, 0n)), true);
-t("sol SOL sent into an ordinary token account", sol(ser(sendTo(mine))), false);
+t("sol SOL sent into an ordinary token account of the wallet is still its SOL", sol(ser(sendTo(mine))), true);
+t("sol ... and leaves when that account is closed to someone", sol(ser(sendTo(mine, 6e8), spl.createCloseAccountInstruction(mine, evil, W)), { tokenAccounts: { [mine.toBase58()]: { owner: W.toBase58(), mint: mint.toBase58(), amount: 0n, lamports: 2_039_280n } } }, loose), false, /drain blocked: 60\.2%/);
 t("sol wrap into someone else's wSOL account", sol(ser(sendTo(evil)), acct(evil, evil, spl.NATIVE_MINT, 0n)), false);
 t("sol wrap more than the balance", sol(ser(sendTo(wsol, 2e9)), wAcc(0n)), false);
 t("sol another signer's SOL into the wallet's wSOL is not a wrap", sol(ser(sendTo(wsol, 1000, other.publicKey)), wAcc(0n)), false);
