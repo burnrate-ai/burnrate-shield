@@ -105,7 +105,37 @@
   {
     "file": "shield.ts",
     "op": "> to >=",
-    "code": "!tx.router && tx.amount > 0n",
+    "code": "!exempt(tx, cfg) && tx.amount > 0n",
     "why": "A grant of zero is never over a limit and charges zero to the session."
+  },
+  {
+    "file": "evm-adapter.ts",
+    "op": "> to >=",
+    "code": "if (a[sweep ? 1 : 0] > p.min)",
+    "why": "At equality both set the same minimum."
+  },
+  {
+    "file": "refusal.ts",
+    "op": "< to <=",
+    "code": "lines.length < 2) return null",
+    "why": "With exactly two lines (header and address) no field follows, so the rest of the function returns null as well."
+  },
+  {
+    "file": "refusal.ts",
+    "op": "allow false to true",
+    "code": "export const signIn = (allow: false",
+    "why": "A type annotation: tsx strips it, nothing runs differently."
+  },
+  {
+    "file": "evm-adapter.ts",
+    "op": "> to >=",
+    "code": "q != null && q > f.held ? (q * f.bips",
+    "why": "At equality the quote's share and the sure share are the same number."
+  },
+  {
+    "file": "evm-adapter.ts",
+    "op": "> to >=",
+    "code": "from.balance + (q != null && q > f.held ? q : f.held)",
+    "why": "At equality both add the same amount."
   }
 ]

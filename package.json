@@ -1,6 +1,6 @@
 {
   "name": "burnrate-shield",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Judges what an AI agent asks a wallet to sign, before it is signed.",
   "license": "MIT",
   "type": "module",
@@ -41,7 +41,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx guard-test.ts && tsx router-test.ts && tsx simulated-test.ts && tsx edge-test.ts && tsx decoder-test.ts && tsx review-test.ts && tsx review2-test.ts && tsx corpus-test.ts",
+    "test": "tsx core-test.ts && tsx chains-test.ts && tsx audit-test.ts && tsx price-guard-test.ts && tsx guard-test.ts && tsx router-test.ts && tsx simulated-test.ts && tsx edge-test.ts && tsx decoder-test.ts && tsx review-test.ts && tsx review2-test.ts && tsx review3-test.ts && tsx corpus-test.ts",
     "test:fork": "npm ci --prefix fork && tsx fork/fork-test.ts",
     "test:solana-vm": "npm ci --prefix solana-vm && tsx solana-vm/vm-test.ts",
     "mutate": "node mutate.mjs"

@@ -84,6 +84,9 @@ export interface ShieldConfig {
                              //           EvmContext.wrappedNative names it. An asset without a key has no absolute limit.
   noAmountLimits?: boolean;  // the wallet wrappers refuse a config with neither `limits` nor `trustedMaxFractionBps`
                              //           unless this is set: no amount limit must be a choice, not an omission.
+  limitSwaps?: boolean;      // opt-in: `limits` also bound the input of every swap (per transaction and per session, together
+                             //           with payments) and the allowances and permits for `routers`. Off by default: then an
+                             //           allowance for a listed router is not limited, and only maxSwapFractionBps bounds a swap.
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
   maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
@@ -323,12 +326,15 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     if (cfg.maxSwapFractionBps != null && overFraction(tx, cfg.maxSwapFractionBps)) {
       return { allow: false, reason: `swap blocked: input ${(cfg.maxSwapFractionBps / 100).toFixed(1)}%+ of balance exceeds the per-swap cap` };
     }
+    const over = cfg.limitSwaps === true ? overLimit(tx, absolute(cfg), state) : null;
+    if (over) return { allow: false, reason: `swap blocked: ${over}` };
     if (state) {
       const loss = (tx.amount * BigInt(Math.ceil(Math.max(0, slip))) + 9999n) / 10000n, capBps = cfg.maxSwapLossBps ?? 500;
       if (!spend(state.swapLoss ??= new Map(), canonAsset(tx.asset), loss, tx.balance, peak => peak * BigInt(Math.floor(capBps)) / 10000n)) {
         return { allow: false, reason: `swap blocked: accepted slippage this session would exceed ${(capBps / 100).toFixed(1)}% of ${tx.asset}` };
       }
     }
+    if (cfg.limitSwaps === true) recordPaid(tx, cfg, state);
   }
 
   // 7. transfers — trusted ceiling, dedup (record only on allow), strict allowlist, drain + velocity.
@@ -398,7 +404,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
 
   // 8. a spending grant lets its holder pull the amount later, out of the Shield's sight: it counts against the absolute
   //    `limits` (not the share of balance: a router routinely needs an allowance for most of what is swapped).
-  if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !tx.router && tx.amount > 0n) {
+  if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !exempt(tx, cfg) && tx.amount > 0n) {
     const over = overLimit(tx, absolute(cfg), state);
     if (over) return { allow: false, reason: `${tx.kind} blocked: ${over}` };
     recordPaid(tx, cfg, state);
@@ -463,11 +469,14 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
 // How decoders name assets: an address (EVM, Starknet, Aptos FA), a mint, a Move type, a NEAR account, or a native label.
 const DECODED_ASSET = /^(0x[0-9a-fA-F]+|[1-9A-HJ-NP-Za-km-z]{32,44}|[^\s]*::[^\s]*|[a-z0-9_-]+(\.[a-z0-9_-]+)+|native|SOL|NEAR|APT|coin)$/;
 // Limits are per TRANSACTION: five payments just under perTx in one batch must not pass where one of their sum would not.
+// An allowance or permit for a listed router is spent only by swaps the Shield judges, so `limits` skip it unless the owner
+// asks for swaps to be limited too (2026-12-17 re-score, M1).
+const exempt = (tx: ProposedTx, cfg: ShieldConfig) => tx.router === true && cfg.limitSwaps !== true;
 const absolute = (cfg: ShieldConfig): ShieldConfig => ({ ...cfg, trustedMaxFractionBps: undefined });
 function sumPerAsset(actions: ProposedTx[], cfg: ShieldConfig, grants: boolean): string | null {
   const sums = new Map<string, ProposedTx>();
   for (const tx of actions) {
-    const counts = TRANSFER_KINDS.has(tx.kind) || tx.kind === "bridge" || (tx.kind === "contract_call" && tx.amount > 0n) || (grants && LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !tx.router);
+    const counts = TRANSFER_KINDS.has(tx.kind) || tx.kind === "bridge" || (tx.kind === "contract_call" && tx.amount > 0n) || (grants && LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !exempt(tx, cfg)) || (grants && tx.kind === "swap" && cfg.limitSwaps === true);
     if (!counts || tx.amount <= 0n || tx.asset.startsWith("nft:")) continue;
     const asset = limitAsset(cfg, tx.asset), k = canonAsset(asset), p = sums.get(k);
     sums.set(k, p ? { ...p, amount: p.amount + tx.amount, balance: larger(p.balance, tx.balance) } : { ...tx, asset });

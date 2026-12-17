@@ -29,6 +29,7 @@ const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const BUDGET = "ComputeBudget111111111111111111111111111111";
+const STAKE = "Stake11111111111111111111111111111111111111";
 const MEMO = new Set(["MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"]);
 
 const BUILTIN = new Set([TOKEN, TOKEN22, ATA, BUDGET, ...MEMO]);
@@ -183,6 +184,21 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
   };
   const handover = (kind: ProposedTx["kind"], to: string, asset: string) => out.push({ kind, to, asset, amount: 0n, balance: 0n, provenance });
 
+  // Native staking (2026-12-17 re-score, S4h). A stake account initialized in this transaction with the wallet as the
+  // withdrawer and no lockup stays the wallet's: only the withdrawer can take the SOL out, and the staker can only choose
+  // a validator, split or merge (merging needs the same authorities). Funding such an account is not a payment.
+  const ownStake = new Set<string>();
+  for (const ix of instructions) if (ix.programId === STAKE && ix.data.length >= 4 && ix.accounts[0]) {
+    const d = ix.data, tag = uint(d, 0, 4);
+    if (tag === 0n && base58(d.subarray(36, 68)) === wallet && uint(d, 68, 16) === 0n) ownStake.add(ix.accounts[0]);   // Initialize
+    if (tag === 9n && ix.accounts[3] === wallet) ownStake.add(ix.accounts[0]);                                         // InitializeChecked
+  }
+  const fund = (to: string, lamports: bigint, owner: Uint8Array) => {
+    if (!ownStake.has(to) || base58(owner) !== STAKE) return false;
+    if (lamports > ctx.solBalance) throw new Error("stakes more than the SOL balance");
+    return true;
+  };
+
   const rent = new Map<string, bigint>();               // owner -> rent the wallet pays for accounts it will not own
   for (const ix of instructions) {
     const { programId: p, data: d } = ix;
@@ -203,7 +219,7 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
 
     if (p === SYSTEM) {
       switch (Number(uint(d, 0, 4))) {
-        case 0: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // CreateAccount
+        case 0: if (acc(0) !== wallet || !fund(acc(1), uint(d, 4, 8), d.subarray(20, 52))) paySol(acc(0), acc(1), uint(d, 4, 8)); continue;   // CreateAccount
         case 1: {                                                            // Assign: the program becomes the account's owner
           const to = base58(d.subarray(4, 36));
           if (BUILTIN.has(to)) throw new Error("a wallet assigned to a built-in program is lost");
@@ -211,7 +227,9 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
         }
         case 2: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // Transfer
         case 3: {                                                            // CreateAccountWithSeed: base, seed, lamports
-          const seed = Number(uint(d, 36, 8)); paySol(acc(0), acc(1), uint(d, 44 + seed, 8)); continue;
+          const seed = Number(uint(d, 36, 8)), n = uint(d, 44 + seed, 8);
+          if (acc(0) !== wallet || !fund(acc(1), n, d.subarray(60 + seed, 92 + seed))) paySol(acc(0), acc(1), n);
+          continue;
         }
         case 4: case 6: handover("durable_nonce", acc(0), "nonce"); continue; // Advance / Initialize nonce
         case 5: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // WithdrawNonce
@@ -267,6 +285,19 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
         case 26: if (d[1] === 1) { move(acc(0), acc(2), uint(d, 2, 8), acc(1)); continue; }  // TransferCheckedWithFee
       }
       throw new Error(`unsupported token instruction ${d[0]}`);
+    }
+
+    if (p === STAKE) {
+      switch (Number(uint(d, 0, 4))) {
+        case 0: case 2: case 3: case 5: case 7: case 9: case 13: continue;   // initialize, delegate, split, deactivate, merge: no SOL leaves
+        case 1: case 10: {                                                   // Authorize / AuthorizeChecked
+          const to = d[0] === 1 ? base58(d.subarray(4, 36)) : acc(3);
+          if (to !== wallet) handover("set_authority", to, "stake");
+          continue;
+        }
+        case 4: paySol(acc(0), acc(1), uint(d, 4, 8)); continue;             // Withdraw
+      }
+      throw new Error("unsupported stake instruction");
     }
 
     const j = p === JUPITER && ctx.swapTokens ? readJupiter(ix.accounts, d) : null;

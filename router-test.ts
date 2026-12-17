@@ -31,7 +31,7 @@ equal("two steps through the router", go([U.v2(HERE, 100n, 5n, [USDC, WETH]), U.
 equal("sweeping what is not there", go([U.v2(ME, 100n, 5n, [USDC, WETH]), U.sweep(DAI, ME, 0n)]), [USDC, 100n, WETH, 5n]);
 equal("unused ETH comes back", go([U.wrap(HERE, 60n), U.v2(ME, 60n, 5n, [WETH, USDC], false), U.sweep(ETH, ME, 0n)], 100n), ["native", 100n, USDC, 5n]);
 // V4: the settlement bounds the swap
-equal("v4, token in", go([U.v4([U.single(USDC, false, 1n, 1n), U.settleAll(USDC, 100n), U.takeAll(ETH, 5n)])]), [USDC, 100n, "native", 5n]);
+equal("v4, token in: a hookless exact-input swap owes what it names, whatever SETTLE_ALL allows", go([U.v4([U.single(USDC, false, 1n, 1n), U.settleAll(USDC, 100n), U.takeAll(ETH, 5n)])]), [USDC, 1n, "native", 5n]);
 equal("v4, ETH in", go([U.v4([U.single(USDC, true, 100n, 0n), U.settleAll(ETH, 100n), U.takeAll(USDC, 5n)])], 100n), ["native", 100n, USDC, 5n]);
 equal("v4, ETH in, change swept", go([U.v4([U.single(USDC, true, 60n, 0n), U.settleAll(ETH, 60n), U.takeAll(USDC, 5n)]), U.sweep(ETH, ME, 0n)], 100n), ["native", 100n, USDC, 5n]);
 equal("v4, ETH in, a maximum above what was sent", go([U.v4([U.settleAll(ETH, 200n), U.takeAll(USDC, 5n)])], 100n), ["native", 100n, USDC, 5n]);
@@ -68,7 +68,8 @@ refuses("v4, the user's whole balance", [U.v4([U.settleAll(USDC, ALL), U.takeAll
 refuses("v4, open-ended settlement", [U.v4([U.settle(USDC, 0n, true), U.takeAll(WETH, 5n)])], /open-ended/);
 refuses("v4, fee to someone", [U.v4([U.settleAll(USDC, 100n), ["10", U.portion(WETH, EVIL, 100n)[1]], U.takeAll(WETH, 5n)])], /V4 action 0x10/);
 refuses("v4, actions and parameters differ in number", [["10", encodeAbiParameters(parseAbiParameters("bytes, bytes[]"), ["0x060c", ["0x"]])]], /V4 actions and parameters/);
-refuses("fee to someone", [U.v2(HERE, 100n, 5n, [USDC, WETH]), U.portion(WETH, EVIL, 100n), U.sweep(WETH, ME, 1n)], /command 0x06/);
+equal("an interface fee of 1% comes out of the guaranteed proceeds", go([U.v2(HERE, 100n, 5n, [USDC, WETH]), U.portion(WETH, EVIL, 100n), U.sweep(WETH, ME, 1n)]), [USDC, 100n, WETH, 4n]);
+refuses("a fee above 1% to someone", [U.v2(HERE, 100n, 5n, [USDC, WETH]), U.portion(WETH, EVIL, 101n), U.sweep(WETH, ME, 1n)], /101 bips .* more than an interface fee/);
 for (const c of ["01", "02", "03", "05", "07", "09", "0d", "0e", "11", "14", "21", "40", "80", "88", "90"]) refuses(`command 0x${c}`, [[c, U.v2(ME, 100n, 5n, [USDC, WETH])[1]]], new RegExp(`command 0x${c} is not supported`));
 for (const p of [[], [USDC]]) refuses("path too short", [U.v2(ME, 1n, 1n, p)], /bad path/);
 for (const hex of ["0x", USDC, USDC + "0001f4" + WETH.slice(2, -2)]) refuses("v3 path malformed", [["00", encodeAbiParameters(parseAbiParameters("address, uint256, uint256, bytes, bool"), [ME, 1n, 1n, hex as any, true])]], /bad V3 path/);

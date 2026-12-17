@@ -14,7 +14,7 @@ With the default config, an allowed request does not
 - give an allowance, permit or delegate to anyone outside `spenders` (or `allowlist` if you do not set it),
 - give control of the wallet to anyone outside `authorities`,
 - swap into a token outside `swapTokens`, or accept more loss than the limits,
-- send more than `limits` or `trustedMaxFractionBps` allow, if you set them (`limits` also cover approvals, permits and delegates, summed over the transaction, except allowances for your own `routers`, which only swaps the Shield judges can spend). Wrapped SOL counts as SOL, and WETH as `"native"` when you name it in `wrappedNative`.
+- send more than `limits` or `trustedMaxFractionBps` allow, if you set them (`limits` also cover approvals, permits and delegates, summed over the transaction, except allowances for your own `routers`, which only swaps the Shield judges can spend; swaps and those allowances count too if you set `limitSwaps: true`). Wrapped SOL counts as SOL, and WETH as `"native"` when you name it in `wrappedNative`.
 
 What cannot be decoded with certainty is refused.
 
@@ -43,7 +43,8 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 ## What the Shield does not protect from
 
 - A stolen key, or a signer the agent can reach without the Shield.
-- A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet. A router in `routers` that lets others spend its users' allowances could spend an allowance beyond `limits`.
+- A listed payee, router or contract that is itself malicious or gets compromised. On Solana an allowlisted program may move every token of the wallet. A router in `routers` that lets others spend its users' allowances could spend an allowance beyond `limits`, unless you set `limitSwaps: true`.
+- Swaps beyond `limits`: without `limitSwaps`, a swap through a listed router is bounded only by `maxSwapFractionBps` (half the balance by default in the decoders), the slippage limits and `swapTokens`, whatever `limits` say.
 - Slow loss within the limits over many sessions. Nothing is remembered once you drop `state`.
 - A wrong amount to the right payee, unless it breaks a limit you set. **There is no amount limit for listed payees by default.**
 - Tokens that charge a fee on transfer. A router checks the minimum output before the token takes its fee, so you receive less than the limit suggests. Keep such tokens out of `swapTokens`.
@@ -55,12 +56,14 @@ Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and
 - Chains whose transactions need their own fields or format (zkSync, Celo): the viem wrapper signs standard fields with the default serializer, and other fields are refused.
 - An asset without a `limits` key: a limit on one asset leaves the others unlimited.
 - What a Permit2 witness (an order's terms) says, if you list its spender in `witnessSpenders`.
-- Readable messages you approve in `allowMessage`.
+- Readable messages you approve in `allowMessage`, and sign-in messages (Sign-In with Ethereum or Solana) for the wallet, which are signed unless `allowSignIn` is `false` or refuses the site. A sign-in moves nothing on chain; what the site then lets the logged-in agent do is outside the Shield's view. One carrying ReCap capabilities is refused.
+- An interface fee of up to 1% of a Universal Router swap is a payment to its recipient (a payee, held to the payee rules), counted at the share of the proceeds the router is sure to hold; the actual fee can be a little more if the swap pays out more than its minimum.
+- A stake account opened with the wallet as withdrawer and no lockup counts as the wallet's own SOL; the staker it names can choose the validator, split and merge, but not withdraw.
 - The NEAR, Starknet and Aptos adapters read a description of the call, not the bytes. They are experimental.
 
 ## Not supported, therefore refused
 
-Aggregators other than Jupiter, the older Jupiter instructions, V3 multi-hop paths and ETH payouts outside the Universal Router, Universal Router calls with interface fees or other recipients, router multicalls with ETH attached, V2 exact-output and fee-on-transfer functions, smart-contract creation, opaque hashes, durable nonces, any typed data other than ERC-2612, DAI and Permit2 permits and EIP-3009.
+Aggregators other than Jupiter, the older Jupiter instructions, Universal Router calls that pay other recipients (except an interface fee of up to 1%, which is a payment), router multicalls with ETH attached, V3 exact-output swaps with ETH attached, proceeds left in a router, governor votes and other calls to contracts the decoder does not know, Solana calls to unknown programs (also when the wallet only signs: as fee payer it is writable), stake instructions other than initialize, delegate, split, merge, deactivate, withdraw and authorize, smart-contract creation, opaque hashes, durable nonces, any typed data other than ERC-2612, DAI and Permit2 permits and EIP-3009.
 
 ## How it is checked
 

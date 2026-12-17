@@ -3,7 +3,7 @@
 //   web3.js: VersionedTransaction.deserialize(await guarded.signTransaction(tx.serialize()))
 import { newState, requireAmountChoice, type ShieldConfig, type ShieldState } from "./shield.js";
 import { inspectSolanaTx, parseSolanaTransaction, type SolanaContext } from "./solana-adapter.js";
-import { readable, refuse, ShieldRefusal } from "./refusal.js";
+import { readable, refuse, ShieldRefusal, signIn, signInDomain } from "./refusal.js";
 
 export interface SolanaGuardOptions {
   // Raw ed25519 over the given bytes, e.g. m => nacl.sign.detached(m, secretKey). Keep it out of the agent's reach.
@@ -12,6 +12,8 @@ export interface SolanaGuardOptions {
   config: ShieldConfig;
   state?: ShieldState;
   allowMessage?: (text: string) => boolean;     // omitted = refused
+  // Sign-In with Solana for this wallet is signed unless this is false or returns false for the site's domain (0.3.2).
+  allowSignIn?: false | ((domain: string) => boolean);
 }
 
 export function guardSolana(address: string, opts: SolanaGuardOptions) {
@@ -40,7 +42,7 @@ export function guardSolana(address: string, opts: SolanaGuardOptions) {
     async signMessage(message: string | Uint8Array): Promise<Uint8Array> {
       let text: unknown = message;
       try { if (typeof message !== "string") text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(message); } catch { text = undefined; }
-      if (!readable(text) || opts.allowMessage?.(text) !== true) refuse("this message is not one the owner allows");
+      if (!readable(text) || (opts.allowMessage?.(text) !== true && !signIn(opts.allowSignIn, signInDomain(text, address, "Solana")))) refuse("this message is not one the owner allows");
       return opts.signBytes(new TextEncoder().encode(text as string));
     },
   });

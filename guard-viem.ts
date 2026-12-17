@@ -4,7 +4,7 @@
 import type { LocalAccount } from "viem";
 import { newState, requireAmountChoice, type Decision, type ShieldConfig, type ShieldState } from "./shield.js";
 import { inspectEvmAuthorization, inspectEvmTx, inspectEvmTypedData, type EvmContext } from "./evm-adapter.js";
-import { readable, refuse, ShieldRefusal } from "./refusal.js";
+import { readable, refuse, ShieldRefusal, signIn, signInDomain } from "./refusal.js";
 
 export interface GuardOptions {
   // Called for every signature, so balances and provenance are current. It must not read them from the agent.
@@ -12,6 +12,8 @@ export interface GuardOptions {
   config: ShieldConfig;
   state?: ShieldState;                          // default: one session for the lifetime of the wrapper
   allowMessage?: (text: string) => boolean;     // personal_sign of readable text. Omitted = refused
+  // Sign-In with Ethereum for this wallet is signed unless this is false or returns false for the site's domain (0.3.2).
+  allowSignIn?: false | ((domain: string) => boolean);
 }
 
 export function guardAccount(account: LocalAccount, opts: GuardOptions): LocalAccount {
@@ -34,7 +36,7 @@ export function guardAccount(account: LocalAccount, opts: GuardOptions): LocalAc
     async signTransaction(tx: any) { return account.signTransaction(approved(inspectEvmTx(tx, await ctx("signTransaction"), opts.config, state))); },
     async signTypedData(td: any) { return account.signTypedData(approved(inspectEvmTypedData(td, await ctx("signTypedData"), opts.config, state))); },
     async signMessage({ message }: { message: unknown }) {
-      if (!readable(message) || opts.allowMessage?.(message) !== true) refuse("this message is not one the owner allows");
+      if (!readable(message) || (opts.allowMessage?.(message) !== true && !signIn(opts.allowSignIn, signInDomain(message, account.address, "Ethereum")))) refuse("this message is not one the owner allows");
       return account.signMessage({ message: message as string });
     },
     async sign() { return refuse("a bare hash cannot be judged"); },

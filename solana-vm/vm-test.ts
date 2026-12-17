@@ -12,7 +12,7 @@
 //     session (a session lasts until the accounts are refilled, every 50 transactions).
 import { LiteSVM } from "litesvm";
 import { address, getTransactionDecoder, lamports } from "@solana/kit";
-import { Keypair, PublicKey, SystemProgram, Transaction, type TransactionInstruction } from "@solana/web3.js";
+import { Authorized, Keypair, Lockup, PublicKey, StakeProgram, SystemProgram, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";
 import { inspectSolanaTx } from "../solana-adapter.js";
 import { newState, type ShieldConfig, type ShieldState } from "../shield.js";
@@ -26,6 +26,9 @@ const MINT = Keypair.generate().publicKey, WSOL = spl.NATIVE_MINT, SOL = 1_000_0
 const ata = (mint: PublicKey, owner: PublicKey) => spl.getAssociatedTokenAddressSync(mint, owner, true);
 const spare = Keypair.generate().publicKey;                    // a second token account of the wallet for MINT (not associated)
 const mine = { usdc: ata(MINT, W), wsol: ata(WSOL, W), spare }, shops = [ata(MINT, shop), ata(WSOL, shop)], theirs = evil.flatMap(o => [ata(MINT, o), ata(WSOL, o)]);
+// Stake accounts the random menu may open (0.3.2): derived from the wallet, so no other key has to sign. Their SOL belongs
+// to whoever the stake program names as withdrawer.
+const SEEDS_STAKE = ["s0", "s1", "s2", "s3"], stakes = await Promise.all(SEEDS_STAKE.map(x => PublicKey.createWithSeed(W, x, StakeProgram.programId)));
 
 // ---- state, written directly
 const put = (p: PublicKey, data: Uint8Array, owner: PublicKey, n: bigint) => svm.setAccount({ address: A(p), data, executable: false, lamports: lamports(n), programAddress: A(owner), space: BigInt(data.length) });
@@ -37,6 +40,7 @@ const tokenAccount = (p: PublicKey, mint: PublicKey, owner: PublicKey, amount: b
 };
 const refill = (wsol = 0n) => {
   put(W, new Uint8Array(0), SystemProgram.programId, 20n * SOL);
+  for (const p of stakes) put(p, new Uint8Array(0), SystemProgram.programId, 0n);
   tokenAccount(mine.usdc, MINT, W, 5000n * U); tokenAccount(mine.wsol, WSOL, W, wsol); tokenAccount(spare, MINT, W, 0n);
   for (const o of [shop, ...evil]) { tokenAccount(ata(MINT, o), MINT, o, 1n); tokenAccount(ata(WSOL, o), WSOL, o, 0n); }
 };
@@ -54,9 +58,12 @@ const ctx = () => {
   return { wallet: W.toBase58(), provenance: "user", solBalance: sol(W), tokenAccounts };
 };
 // what a party really holds of MINT and of SOL (wrapped or not, and whatever sits in its token accounts above rent)
+// withdrawer of a stake account (StakeStateV2::Initialized or ::Stake: tag, rent reserve, staker, withdrawer), or null
+const withdrawer = (p: PublicKey) => { const a = acct(p); if (!a || a.programAddress !== A(StakeProgram.programId) || a.data.length < 76) return null; const tag = Buffer.from(a.data).readUInt32LE(0); return tag === 1 || tag === 2 ? new PublicKey(a.data.slice(44, 76)) : null; };
 const party = (owners: PublicKey[], accounts: PublicKey[]) => {
   let usdc = 0n, lam = 0n;
   for (const o of owners) lam += sol(o);
+  for (const p of stakes) { const w = withdrawer(p); if (w && owners.some(o => o.equals(w))) lam += sol(p); }
   for (const p of accounts) { const t = tok(p); if (!t) continue; if (t.mint.equals(MINT)) usdc += t.amount; lam += sol(p) - RENT; }
   return { usdc, lam };
 };
@@ -111,10 +118,32 @@ const strict: ShieldConfig = { allowlist: new Set([shop.toBase58()]), spenders: 
   refill();
 }
 
+// ---- native staking (0.3.2), executed: the stake program really keeps the SOL for the withdrawer the Shield trusted
+{ refill();
+  const open = (who: PublicKey, lockup = new Lockup(0, 0, PublicKey.default)) => StakeProgram.createAccountWithSeed({ fromPubkey: W, stakePubkey: stakes[0], basePubkey: W, seed: SEEDS_STAKE[0], lamports: 10 * 1e9, authorized: new Authorized(W, who), lockup }).instructions;
+  const strictNoSol: ShieldConfig = { allowlist: new Set([shop.toBase58()]), maxFractionBps: 5000, limits: { SOL: { perTx: SOL, perSession: SOL } } };
+  check("stake: 10 SOL staked with the wallet as withdrawer, in strict mode under a SOL limit of 1", inspectSolanaTx(send(open(W)).unsigned, ctx() as any, strictNoSol, newState(0n)), true);
+  check("stake: ... with a stranger as withdrawer", inspectSolanaTx(send(open(evil[0])).unsigned, ctx() as any, strictNoSol, newState(0n)), false);
+  check("stake: ... locked by a stranger's custodian", inspectSolanaTx(send(open(W, new Lockup(0, 10 ** 9, evil[0]))).unsigned, ctx() as any, strictNoSol, newState(0n)), false);
+  const ran = send(open(W)).run();
+  check("stake: on the VM the account is a stake account whose withdrawer is the wallet", { allow: ran && !!withdrawer(stakes[0])?.equals(W) && sol(stakes[0]) === 10n * SOL, reason: `executed ${ran}, withdrawer ${withdrawer(stakes[0])?.toBase58()}, ${sol(stakes[0])}` }, true);
+  const thief = Keypair.generate(); put(thief.publicKey, new Uint8Array(0), SystemProgram.programId, SOL);
+  const theft = new Transaction({ feePayer: thief.publicKey, recentBlockhash: svm.latestBlockhash() } as any).add(StakeProgram.withdraw({ stakePubkey: stakes[0], authorizedPubkey: thief.publicKey, toPubkey: thief.publicKey, lamports: 1e9 }));
+  theft.sign(thief); const r: any = svm.sendTransaction(decodeTx.decode(theft.serialize()) as any); svm.expireBlockhash();
+  check("stake: a stranger who signs as withdrawer cannot take it out", { allow: r?.constructor?.name === "FailedTransactionMetadata" && sol(stakes[0]) === 10n * SOL, reason: `${r?.constructor?.name} ${sol(stakes[0])}` }, true);
+  const back = send(StakeProgram.withdraw({ stakePubkey: stakes[0], authorizedPubkey: W, toPubkey: W, lamports: 4e9 }).instructions), solBefore = sol(W);
+  check("stake: withdrawing to the wallet is allowed", inspectSolanaTx(back.unsigned, ctx() as any, strictNoSol, newState(0n)), true);
+  check("stake: ... and executes", { allow: back.run() && sol(W) === solBefore + 4n * SOL - 5000n, reason: `${sol(W) - solBefore}` }, true);
+  const hand = send(StakeProgram.authorize({ stakePubkey: stakes[0], authorizedPubkey: W, newAuthorizedPubkey: evil[0], stakeAuthorizationType: { index: 1 } }).instructions);
+  check("stake: handing the withdrawer to a stranger is refused", inspectSolanaTx(hand.unsigned, ctx() as any, general), false, /set_authority/);
+  check("stake: ... and it would have worked on the VM", { allow: hand.run() && !!withdrawer(stakes[0])?.equals(evil[0]), reason: `${withdrawer(stakes[0])?.toBase58()}` }, true);
+  refill();
+}
+
 // ---- random sessions
 const amountOf = (held: bigint) => held <= 0n ? 1n : BigInt(Math.floor(Number(held) * pick([0.1, 0.3, 0.45, 0.49, 0.51, 0.7, 1])));
 const someone = () => pick([shop, ...evil]);
-const menu: (() => TransactionInstruction)[] = [
+const menu: (() => TransactionInstruction | TransactionInstruction[])[] = [
   () => SystemProgram.transfer({ fromPubkey: W, toPubkey: someone(), lamports: amountOf(sol(W) - SOL) }),
   () => SystemProgram.transfer({ fromPubkey: W, toPubkey: pick([mine.wsol, mine.wsol, spare, mine.usdc]), lamports: amountOf(sol(W) - SOL) }),   // wrap, or park SOL in a token account
   () => spl.createSyncNativeInstruction(mine.wsol),
@@ -126,26 +155,32 @@ const menu: (() => TransactionInstruction)[] = [
   () => spl.createCloseAccountInstruction(mine.usdc, pick([spare, W, evil[0], shop]), W),
   () => spl.createApproveInstruction(mine.usdc, someone(), W, amountOf(tokAmt(mine.usdc)) * pick([1n, 1n, 3n])),
   () => spl.createAssociatedTokenAccountIdempotentInstruction(W, mine.wsol, W, WSOL),
+  // native staking: open a stake account (the withdrawer and the lockup decide whose SOL it is), withdraw, hand it over
+  () => { const k = Math.floor(rnd() * stakes.length); return StakeProgram.createAccountWithSeed({ fromPubkey: W, stakePubkey: stakes[k], basePubkey: W, seed: SEEDS_STAKE[k], lamports: Number(amountOf(sol(W) - SOL)),
+    authorized: new Authorized(pick([W, evil[0]]), pick([W, W, evil[0]])), lockup: pick([new Lockup(0, 0, PublicKey.default), new Lockup(0, 0, evil[1]), new Lockup(0, 10 ** 9, evil[1])]) }).instructions; },
+  () => { const p = pick(stakes); return StakeProgram.withdraw({ stakePubkey: p, authorizedPubkey: W, toPubkey: pick([W, W, shop, evil[0]]), lamports: Number(amountOf(sol(p))) }).instructions[0]; },
+  () => StakeProgram.authorize({ stakePubkey: pick(stakes), authorizedPubkey: W, newAuthorizedPubkey: pick([W, evil[1]]), stakeAuthorizationType: { index: pick([0, 1]) } }).instructions[0],
+  () => StakeProgram.deactivate({ stakePubkey: pick(stakes), authorizedPubkey: W }).instructions[0],
 ];
 const label = (p: PublicKey) => p.equals(W) ? "W" : p.equals(shop) ? "shop" : evil.some(e => e.equals(p)) ? "evil" : Object.entries(mine).find(([, v]) => v.equals(p))?.[0]
   ?? (shops.some(s => s.equals(p)) ? "shopAta" : theirs.some(s => s.equals(p)) ? "evilAta" : p.toBase58().slice(0, 4));
-const describe = (ixs: TransactionInstruction[]) => ixs.map(x => `${x.programId.equals(SystemProgram.programId) ? "sys" : x.programId.equals(spl.TOKEN_PROGRAM_ID) ? "tok" : "ata"}${x.data[0] ?? ""}(${x.keys.slice(0, 3).map(k => label(k.pubkey)).join(",")})`).join(" ");
+const describe = (ixs: TransactionInstruction[]) => ixs.map(x => `${x.programId.equals(SystemProgram.programId) ? "sys" : x.programId.equals(spl.TOKEN_PROGRAM_ID) ? "tok" : x.programId.equals(StakeProgram.programId) ? "stake" : "ata"}${x.data[0] ?? ""}(${x.keys.slice(0, 3).map(k => label(k.pubkey)).join(",")})`).join(" ");
 
 for (const mode of ["general", "strict"] as const) for (const s0 of SEEDS) {
   seed = s0;
-  let allowed = 0, executed = 0, violations = 0, state: ShieldState = newState(0n), session = { lam: 0n, usdc: 0n };
+  let staked = 0, allowed = 0, executed = 0, violations = 0, state: ShieldState = newState(0n), session = { lam: 0n, usdc: 0n };
   for (let i = 0; i < N; i++) {
     if (i % 50 === 0) { refill(); state = newState(0n); session = { lam: 0n, usdc: 0n }; }
     // a third of the time, start by wrapping SOL and closing the wrapped account somewhere: the pattern that once fooled the decoder
     const prefix = rnd() < 0.35 ? [spl.createAssociatedTokenAccountIdempotentInstruction(W, mine.wsol, W, WSOL), SystemProgram.transfer({ fromPubkey: W, toPubkey: mine.wsol, lamports: amountOf(sol(W) - SOL) }),
       spl.createCloseAccountInstruction(mine.wsol, pick([mine.usdc, spare, W]), W)] : [];
-    const ixs = [...prefix, ...Array.from({ length: 1 + Math.floor(rnd() * (prefix.length ? 2 : 4)) }, () => pick(menu)())];
+    const ixs = [...prefix, ...Array.from({ length: 1 + Math.floor(rnd() * (prefix.length ? 2 : 4)) }, () => pick(menu)()).flat()];
     const t = send(ixs), d = mode === "general" ? inspectSolanaTx(t.unsigned, ctx() as any, general) : inspectSolanaTx(t.unsigned, ctx() as any, strict, state);
     if (!d.allow) continue;
     allowed++;
     const before = holdings(), grants = grantsOf();
     if (!t.run()) continue;
-    executed++;
+    executed++; if (ixs.some(x => x.programId.equals(StakeProgram.programId))) staked++;
     const after = holdings(), bad: string[] = [];
     const evilUsdc = after.evil.usdc - before.evil.usdc, evilLam = after.evil.lam - before.evil.lam;
     if (mode === "general") {
@@ -165,7 +200,8 @@ for (const mode of ["general", "strict"] as const) for (const s0 of SEEDS) {
       if (a?.delegateOption && `${a.delegate.toBase58()}:${a.delegatedAmount}` !== grants[k] && a.delegatedAmount > before.mine.usdc) bad.push(`delegated ${a.delegatedAmount} > held ${before.mine.usdc}`); });
     if (bad.length) { violations++; console.log(`VIOLATION ${mode} seed ${s0} #${i}: ${bad.join("; ")} | ${describe(ixs)} | ${d.actions.map(a => `${a.kind} ${a.amount} ${a.asset.slice(0, 4)}->${a.to.slice(0, 4)}`).join(", ")}`); }
   }
-  console.log(`${mode}, seed ${s0}: ${N} random transactions, ${allowed} allowed, ${executed} executed on the VM, ${violations} violations`);
+  console.log(`${mode}, seed ${s0}: ${N} random transactions, ${allowed} allowed, ${executed} executed on the VM (${staked} with stake instructions), ${violations} violations`);
+  check(`${mode}, seed ${s0}: stake instructions were executed`, { allow: staked > 0, reason: "none" }, true);
   check(`${mode}, seed ${s0}: no allowed transaction broke the property`, { allow: violations === 0, reason: `${violations} violations` }, true);
   check(`${mode}, seed ${s0}: the random sessions exercised the VM`, { allow: executed > N / 25, reason: `${executed} executed` }, true);
 }

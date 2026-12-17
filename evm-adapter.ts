@@ -46,6 +46,7 @@ const UNLIMITED = 1n << 95n;                // above any real balance; catches 2
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
 const ZERO = "0x" + "0".repeat(40);
 const MSG_SENDER = "0x" + "0".repeat(39) + "1";   // SwapRouter02 sentinel for msg.sender
+const ADDRESS_THIS = "0x" + "0".repeat(39) + "2"; // SwapRouter02 sentinel for the router itself (the old SwapRouter uses zero)
 const MAX_DEPTH = 4;
 
 // Approving more than the wallet holds hands over everything it has plus whatever arrives later.
@@ -98,6 +99,26 @@ const ABI = parseAbi([
   "function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
   "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)",
   "function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)",
+  // 0.3.2: V3 multi-hop and exact-output swaps, V2 exact-output and fee-on-transfer swaps, and the router's own payouts
+  "function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum) p)",
+  "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) p)",
+  "function exactOutputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountOut, uint256 amountInMaximum, uint160 sqrtPriceLimitX96) p)",
+  "function exactOutputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountOut, uint256 amountInMaximum, uint160 sqrtPriceLimitX96) p)",
+  "function exactOutput((bytes path, address recipient, uint256 deadline, uint256 amountOut, uint256 amountInMaximum) p)",
+  "function exactOutput((bytes path, address recipient, uint256 amountOut, uint256 amountInMaximum) p)",
+  "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
+  "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline)",
+  "function swapExactTokensForETHSupportingFeeOnTransferTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
+  "function swapTokensForExactTokens(uint256 amountOut, uint256 amountInMax, address[] path, address to, uint256 deadline)",
+  "function swapTokensForExactETH(uint256 amountOut, uint256 amountInMax, address[] path, address to, uint256 deadline)",
+  "function swapETHForExactTokens(uint256 amountOut, address[] path, address to, uint256 deadline)",
+  "function unwrapWETH9(uint256 amountMinimum, address recipient)",
+  "function unwrapWETH9(uint256 amountMinimum)",
+  "function sweepToken(address token, uint256 amountMinimum, address recipient)",
+  "function sweepToken(address token, uint256 amountMinimum)",
+  "function refundETH()",
+  // ERC20Votes: moves voting power, not tokens
+  "function delegate(address delegatee)",
 ]);
 const BY_SELECTOR = new Map(ABI.map(f => [toFunctionSelector(f), f] as const));
 const sig = (f: any) => `${f.name}(${f.inputs.map((i: any) => i.type).join(",")})`;
@@ -173,7 +194,9 @@ function noInfraPayee(actions: ProposedTx[], ctx: EvmContext): ProposedTx[] {
   return actions;
 }
 
-function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: bigint, rawData: string, wallet: string, ctx: EvmContext, depth: number): void {
+// Swap proceeds a router keeps inside one of its multicalls, until an unwrap or sweep there pays them to the wallet.
+type Parked = { action: ProposedTx; tokenIn: string; tokenOut: string; amountIn: bigint; min: bigint };
+function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: bigint, rawData: string, wallet: string, ctx: EvmContext, depth: number, jar?: Map<string, Parked>): void {
   if (depth > MAX_DEPTH) throw new Refuse("calls nested too deeply");
   if (value < 0n) throw new Refuse("negative value");
   const provenance = ctx.provenance ?? UNLABELLED;
@@ -182,8 +205,11 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
   if (!/^0x([0-9a-f]{2})*$/.test(data)) throw new Refuse("calldata is not valid hex");
   if (rawTo == null || rawTo === "") { out.push({ kind: "contract_call", to: "contract-creation", amount: value, ...native }); return; }
   const target = addr(rawTo, "target");
+  const weth = ctx.wrappedNative == null ? undefined : addr(ctx.wrappedNative, "wrapped native token");
 
   if (data === "0x") {
+    // WETH's fallback is deposit(): plain ETH sent to it is wrapped for the sender (2026-12-17 re-score, E4j)
+    if (target === weth) { if (value > ctx.nativeBalance) throw new Refuse("wraps more than the native balance"); return; }
     if (target !== wallet) out.push({ kind: "eth_transfer", to: target, amount: value, ...native });
     return;
   }
@@ -220,24 +246,47 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
     // to be an ERC-20 may be treated as a revoke.
     out.push({ kind: "approve", to: spender, amount, unlimited: overApproval(amount, tok(token).balance), revoke: amount === 0n && erc20(token), ...tok(token) });
   };
-  const swap = (tokenIn: string, tokenOut: string, amountIn: bigint, minOut: bigint, recipient: string) => {
+  const judge = (tokenIn: string, tokenOut: string, amountIn: bigint, minOut: bigint): number => {
+    const quote = ctx.quoteOut?.(tokenIn, tokenOut === "native" ? weth! : tokenOut, amountIn);
+    if (minOut > 0n && (quote == null || quote <= 0n)) throw new Refuse("no trusted quote to judge the swap's minimum output");
+    return minOut === 0n ? 10000 : minOut >= quote! ? 0 : Number(((quote! - minOut) * 10000n + quote! - 1n) / quote!);
+  };
+  // `custody`: the recipient is the router itself. Inside a router multicall the proceeds wait there for an unwrap or sweep
+  // to the wallet, which may also raise the minimum; anywhere else they are a payment to the router, which is refused.
+  const swap = (tokenIn: string, tokenOut: string, amountIn: bigint, minOut: bigint, recipient: string, custody = false) => {
     if (!isRouter) return unknown();
     const inAsset = tokenIn === "native" ? native : tok(tokenIn);
     if (tokenIn !== "native" && !erc20(tokenIn)) throw new Refuse(`balance of token ${tokenIn} is unknown`);
     // A truthful quote does not help if the output token itself is worthless or attacker-made.
     if (!(ctx.swapTokens ?? []).some(x => addr(x, "swap token") === (tokenOut === "native" ? weth : tokenOut))) throw new Refuse(`swap output token ${tokenOut} is not one the owner approved (swapTokens)`);
+    if (custody && jar) {
+      if (jar.has(tokenOut)) throw new Refuse(`two swaps leave ${tokenOut} in the router`);
+      const action: ProposedTx = { kind: "swap", to: target, amount: amountIn, slippageBps: 10000, ...inAsset };
+      out.push(action); jar.set(tokenOut, { action, tokenIn, tokenOut, amountIn, min: minOut }); return;
+    }
     // proceeds sent elsewhere are ALSO a payment to that address; the swap itself is still judged below
     if (recipient !== wallet) out.push({ kind: "erc20_transfer", to: recipient, amount: amountIn, ...inAsset });
-    const quote = ctx.quoteOut?.(tokenIn, tokenOut === "native" ? weth! : tokenOut, amountIn);
-    if (minOut > 0n && (quote == null || quote <= 0n)) throw new Refuse("no trusted quote to judge the swap's minimum output");
-    const slippageBps = minOut === 0n ? 10000 : minOut >= quote! ? 0 : Number(((quote! - minOut) * 10000n + quote! - 1n) / quote!);
-    out.push({ kind: "swap", to: target, amount: amountIn, slippageBps, ...inAsset });
+    out.push({ kind: "swap", to: target, amount: amountIn, slippageBps: judge(tokenIn, tokenOut, amountIn, minOut), ...inAsset });
+  };
+  // A V3 path is token (fee token)+; an exact-output path runs from the output back to the input.
+  const v3path = (path: string, backwards: boolean): [string, string] => {
+    const h = path.slice(2).toLowerCase();
+    if (h.length < 86 || (h.length - 40) % 46) throw new Refuse("bad V3 path");
+    const ends: [string, string] = ["0x" + h.slice(0, 40), "0x" + h.slice(-40)];
+    return backwards ? [ends[1], ends[0]] : ends;
   };
 
-  const weth = ctx.wrappedNative == null ? undefined : addr(ctx.wrappedNative, "wrapped native token");
   if (!abi) {
     const u = readUniversalRouter(data, value, wallet, target, weth);
     for (const p of u.permits) grant(addr(p.token), addr(p.spender), p.amount);
+    // An interface fee is a payment to its recipient out of the proceeds, measured against what the wallet will hold. A fee
+    // on the swap's output is a share of what the swap really pays, estimated with the owner's quote when that is more
+    // than the share of the sure minimum.
+    for (const f of u.fees) {
+      const from = f.token === "native" ? native : tok(f.token), q = f.token === u.tokenIn ? undefined : ctx.quoteOut?.(u.tokenIn, f.token === "native" ? String(weth) : f.token, u.amountIn);
+      const estimate = q != null && q > f.held ? (q * f.bips + 9999n) / 10000n : f.amount;
+      out.push({ kind: "erc20_transfer", to: f.recipient, amount: estimate, ...from, balance: from.balance + (q != null && q > f.held ? q : f.held) });
+    }
     return swap(u.tokenIn, u.tokenOut, u.amountIn, u.minOut, wallet);
   }
   const s = sig(abi);
@@ -290,9 +339,28 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
       if (!inner.length) return unknown();
       if (isRouter && value > 0n) throw new Refuse("router multicall with attached native value is not decoded");
       if (!isRouter) unknown();                       // the batching contract itself must be one the owner trusts
-      for (const d of inner) decodeCall(out, target, 0n, d, wallet, ctx, depth + 1);
+      const box = isRouter ? new Map<string, Parked>() : undefined;
+      for (const d of inner) decodeCall(out, target, 0n, d, wallet, ctx, depth + 1, box);
+      for (const t of box?.keys() ?? []) throw new Refuse(`swap proceeds in ${t} are left in the router, where anyone can take them`);
       return;
     }
+    // The router pays out what it holds: only inside one of its multicalls, and only to the wallet.
+    case "unwrapWETH9(uint256,address)":
+    case "unwrapWETH9(uint256)":
+    case "sweepToken(address,uint256,address)":
+    case "sweepToken(address,uint256)":
+    case "refundETH()": {
+      if (!jar) return unknown();
+      const sweep = s.startsWith("sweep"), to = a.length === (sweep ? 3 : 2) ? addr(a.at(-1)) : wallet;
+      if (to !== wallet) throw new Refuse(`the router pays what it holds to ${to}`);
+      const p = jar.get(sweep ? addr(a[0]) : String(weth));
+      if (!p) return;                                  // none of this multicall's proceeds: the wallet only gains
+      jar.delete(p.tokenOut);
+      if (a[sweep ? 1 : 0] > p.min) p.min = a[sweep ? 1 : 0];
+      p.action.slippageBps = judge(p.tokenIn, p.tokenOut, p.amountIn, p.min);
+      return;
+    }
+    case "delegate(address)": if (!erc20(target)) return unknown(); return attached();
     case "aggregate3(tuple[])": {                      // Multicall3: inner calls run AS Multicall3, not as the wallet
       unknown();
       for (const c of a[0]) decodeCall(out, c.target, 0n, c.callData, wallet, ctx, depth + 1);
@@ -323,22 +391,38 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
       return;
     }
 
+    // V2 Router02. Exact output: at most amountInMax goes in, exactly amountOut comes out (ETH beyond what is needed is
+    // refunded by the router). Fee-on-transfer variants check the minimum on what the recipient really receives.
     case "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)":
     case "swapExactTokensForETH(uint256,uint256,address[],address,uint256)":
+    case "swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)":
+    case "swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)":
+    case "swapTokensForExactTokens(uint256,uint256,address[],address,uint256)":
+    case "swapTokensForExactETH(uint256,uint256,address[],address,uint256)": {
       if (a[2].length < 2) throw new Refuse("bad swap path");
       if (isRouter) attached();
-      return swap(addr(a[2][0]), addr(a[2][a[2].length - 1]), a[0], a[1], addr(a[3]));
+      const exactOut = s.startsWith("swapTokensForExact");
+      return swap(addr(a[2][0]), addr(a[2][a[2].length - 1]), exactOut ? a[1] : a[0], exactOut ? a[0] : a[1], addr(a[3]));
+    }
     case "swapExactETHForTokens(uint256,address[],address,uint256)":
+    case "swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)":
+    case "swapETHForExactTokens(uint256,address[],address,uint256)":
       if (a[1].length < 2) throw new Refuse("bad swap path");
       return swap("native", addr(a[1][a[1].length - 1]), value, a[0], addr(a[2]));
-    case "exactInputSingle(tuple)": {
-      const p = a[0];
-      // The router pulls WETH from the caller only when no ETH is attached; with an exact match it spends the ETH.
-      const paysEth = value > 0n && value === p.amountIn && addr(p.tokenIn) === weth;
+    case "exactInputSingle(tuple)":
+    case "exactInput(tuple)":
+    case "exactOutputSingle(tuple)":
+    case "exactOutput(tuple)": {
+      const p = a[0], exactOut = s.startsWith("exactOutput");
+      const [tokenIn, tokenOut] = "path" in p ? v3path(p.path, exactOut) : [addr(p.tokenIn), addr(p.tokenOut)];
+      const amountIn: bigint = exactOut ? p.amountInMaximum : p.amountIn, minOut: bigint = exactOut ? p.amountOut : p.amountOutMinimum;
+      // The router pulls WETH from the caller only when no ETH is attached; with an exact match it spends the ETH. An
+      // exact-output swap would leave the unused ETH in the router, so attached ETH is refused there.
+      const paysEth = !exactOut && value > 0n && value === amountIn && tokenIn === weth;
       if (isRouter && !paysEth) attached();
       const router02 = !("deadline" in p);
       const to = addr(p.recipient);
-      return swap(paysEth ? "native" : addr(p.tokenIn), addr(p.tokenOut), p.amountIn, p.amountOutMinimum, router02 && to === MSG_SENDER ? wallet : to);
+      return swap(paysEth ? "native" : tokenIn, tokenOut, amountIn, minOut, router02 && to === MSG_SENDER ? wallet : to, to === target || to === (router02 ? ADDRESS_THIS : ZERO));
     }
   }
   return unknown();

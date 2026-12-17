@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.2 (2026-12-17)
+
+Fewer refusals of ordinary actions, from a re-score of 0.3.1 that found no way to move funds. Nothing that was refused for a reason is allowed now; each new reading refuses what it cannot prove harmless.
+
+Added:
+
+- `limitSwaps` (opt-in): `limits` also bound router allowances, router permits and the input of every swap, per transaction and per session, together with payments. Without it, an allowance for a router in `routers` is not held to `limits`, and only `maxSwapFractionBps` bounds a swap (finding M1, now stated in the README and the threat model).
+- EVM: V3 multi-hop (`exactInput`) and exact-output (`exactOutputSingle`, `exactOutput`) swaps on SwapRouter and SwapRouter02; V2 exact-output (`swapTokensForExactTokens`, `swapTokensForExactETH`, `swapETHForExactTokens`) and fee-on-transfer swaps. An exact-output swap counts its maximum input against its exact output; with ETH attached on V3 it is refused, since the unused ETH would stay in the router.
+- EVM: SwapRouter02 and SwapRouter multicalls that leave a swap's proceeds in the router and pay them out to the wallet in the same multicall (`unwrapWETH9`, `sweepToken`, `refundETH`). The larger of the swap's and the payout's minimum is the guarantee. Proceeds left in the router, a payout to anyone else, and two swaps leaving the same token are refused.
+- EVM: plain ETH sent to the WETH contract named in `wrappedNative` is a wrap. ERC20Votes `delegate(address)` on a declared token moves nothing.
+- Universal Router: an interface fee (PAY_PORTION) of up to 1%. It comes out of what the router is sure to hold, so the wallet's guaranteed minimum is lowered by it, and the recipient is reported as a payee of that share: in strict mode list the interface's fee collector in `allowlist` (the Uniswap app's is `0x000000fee13a103a10d593b9ae06b3e05f2e7e1c`). More than 1% stays refused. A V4 SETTLE_ALL is charged what the hookless exact-input swaps before it owe, not its maximum (a hook can charge more, so any hooked, exact-output or unread swap keeps the maximum).
+- Solana: the stake program. SOL put into a stake account that the same transaction initializes with the wallet as withdrawer and no lockup is not a payment. Authorize and AuthorizeChecked to anyone but the wallet are a handover (refused unless in `authorities`), Withdraw to anyone else is a payment; delegate, split, merge and deactivate move nothing. Other stake instructions are refused.
+- Wallet wrappers: a Sign-In with Ethereum (EIP-4361) or Sign-In with Solana message for this wallet is signed unless `allowSignIn` is `false` or refuses its domain. Only the lines the standard defines are accepted; ReCap capabilities (`urn:recap:`) are refused.
+
+Not changed, and why: swaps with no minimum output or above `maxSlippageBps`, swaps of half the balance or more, unlimited approvals, governor votes, calls to unknown Solana programs that the wallet only signs (as fee payer it is writable, so the program could move its SOL), and stake accounts with a lockup or another withdrawer stay refused.
+
+Tests: `review3-test.ts` (189 checks); mutation testing with `--all`: every non-equivalent mutant of the decision code is killed (1,288 of 1,288; the equivalent ones are listed in `mutants-equivalent.json`, each with its reason). `test:solana-vm` now also opens, withdraws from and hands over stake accounts at random and executes the stake cases; the stake program on the VM keeps the SOL for the withdrawer the Shield trusted. Before release: 30,000 random transactions per mode with each of 3 seeds, 13,164 executed on the VM, no violation. `test:fork` on the real Uniswap contracts: no violation (it first found that an interface fee paid to the shop was not named; the fee is now a payment).
+
 ## 0.3.1 (2026-12-17)
 
 Security fixes from a re-score of 0.3.0. **Upgrade if you use Solana with `strictAllowlist: false` or with SOL limits, or judge by simulation.**
