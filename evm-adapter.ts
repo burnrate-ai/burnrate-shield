@@ -149,6 +149,8 @@ export function evmToProposedTxs(raw: EvmTx, ctx: EvmContext): ProposedTx[] {
   const out: ProposedTx[] = [];
   const base = { provenance: ctx.provenance ?? UNLABELLED };
   for (const a of tx.authorizationList ?? []) {
+    // viem names the delegate `address`, older code `contractAddress`: both given and different is ambiguous
+    if (a.address != null && a.contractAddress != null && addr(a.address, "7702 delegate") !== addr(a.contractAddress, "7702 delegate")) throw new Refuse("address and contractAddress disagree");
     const to = addr(a.address ?? a.contractAddress, "7702 delegate");
     // chain id 0 makes an authorization valid on EVERY chain
     if (to !== ZERO && a.chainId != null && (BigInt(a.chainId) === 0n || (ctx.chainId != null && BigInt(a.chainId) !== BigInt(ctx.chainId)))) throw new Refuse("the 7702 authorization is not bound to the expected chain");

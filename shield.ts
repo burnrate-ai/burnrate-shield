@@ -74,7 +74,11 @@ export interface ShieldConfig {
                              //           session. Undefined = off: in a sample of ordinary payments 43% moved half the
                              //           balance or more, so a default would mostly stop honest ones. `limits` fits better.
   limits?: Record<string, { perTx: bigint; perSession: bigint }>; // absolute caps per asset, in base units, for every
-                             //           payee and bridge. Recommended.
+                             //           payee, bridge and spending grant (approve, permit, delegate). perTx is the SUM
+                             //           over one transaction. With the decoders the key is the token address (EVM), the
+                             //           mint (Solana), "native" (EVM) or "SOL". Recommended.
+  noAmountLimits?: boolean;  // the wallet wrappers refuse a config with neither `limits` nor `trustedMaxFractionBps`
+                             //           unless this is set: no amount limit must be a choice, not an omission.
   maxSwapFractionBps?: number;    // R4 (opt-in): block a single swap whose input amount >= this share of balance.
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
   maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
@@ -113,6 +117,7 @@ export interface Decision { allow: boolean; reason: string; }
 const TRANSFER_KINDS = new Set<ProposedTx["kind"]>(["eth_transfer", "erc20_transfer", "spl_transfer"]);
 const HANDOVER_KINDS = new Set<ProposedTx["kind"]>(["set_authority", "set_code"]);
 const SPENDER_KINDS = new Set<ProposedTx["kind"]>(["approve", "sign_permit", "set_approval_for_all", "spl_delegate"]);
+const LIMITED_GRANTS = new Set<ProposedTx["kind"]>(["approve", "sign_permit", "spl_delegate"]);
 // AUDIT-1: the complete vocabulary. inspect() is FAIL-CLOSED on anything else: before this, an unknown kind fell
 // through every rule and came back "within policy".
 export const KNOWN_KINDS: ReadonlySet<string> = new Set<string>([
@@ -383,6 +388,14 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
   }
 
+  // 8. a spending grant lets its holder pull the amount later, out of the Shield's sight: it counts against the absolute
+  //    `limits` (not the share of balance: a router routinely needs an allowance for most of what is swapped).
+  if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && tx.amount > 0n) {
+    const over = overLimit(tx, absolute(cfg), state);
+    if (over) return { allow: false, reason: `${tx.kind} blocked: ${over}` };
+    recordPaid(tx, state);
+  }
+
   if (SPENDER_KINDS.has(tx.kind) && !cfg.spenders) {
     return { allow: true, reason: "within policy (spender matched through the allowlist; set `spenders` to keep payees and spenders apart)" };
   }
@@ -403,19 +416,48 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
   try { actions = decode(); cost = fee?.(); }
   catch (e) { return { allow: false, reason: `could not decode: ${(e as Error).message} (fail-closed)`, actions: [] }; }
   const cfg: ShieldConfig = { ...ownerCfg, maxSwapFractionBps: ownerCfg.maxSwapFractionBps ?? 5000 };
+  const badKey = Object.keys(cfg.limits ?? {}).find(k => !DECODED_ASSET.test(k));
+  if (badKey) return { allow: false, reason: `invalid shield config: limits key '${badKey}' is not how the decoders name an asset (token address, mint, Move type, NEAR account, "native", "SOL", "NEAR", "APT"), so this limit would never apply`, actions };
   if (!trustedLabels(cfg).has(provenance ?? UNLABELLED)) {
     return { allow: false, reason: "transaction did not originate from the owner (untrusted or missing provenance)", actions };
   }
-  const scratch = state ? structuredClone(state) : undefined;
+  // Without a session the transaction is still judged as a whole: a fresh state makes the cumulative caps (velocity,
+  // duplicates, swap losses) apply across its actions, so two 49% transfers in one batch are not two separate 49%s.
+  const scratch = structuredClone(state ?? newState(0n));
   for (const tx of actions) {
     const d = inspect(tx, cfg, scratch);
     if (!d.allow) return { ...d, actions };
   }
-  if (cost && cost.amount > 0n && !spend(scratch ? (scratch.fees ??= new Map()) : new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
+  const total = sumPerAsset(actions, cfg, false) ?? sumPerAsset(actions, absolute(cfg), true);
+  if (total) return { allow: false, reason: `transaction blocked: ${total}`, actions };
+  if (cost && cost.amount > 0n && !spend(scratch.fees ??= new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
     return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
   }
   if (state) Object.assign(state, scratch);
   return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
+}
+
+// How decoders name assets: an address (EVM, Starknet, Aptos FA), a mint, a Move type, a NEAR account, or a native label.
+const DECODED_ASSET = /^(0x[0-9a-fA-F]+|[1-9A-HJ-NP-Za-km-z]{32,44}|[^\s]*::[^\s]*|[a-z0-9_-]+(\.[a-z0-9_-]+)+|native|SOL|NEAR|APT|coin)$/;
+// Limits are per TRANSACTION: five payments just under perTx in one batch must not pass where one of their sum would not.
+const absolute = (cfg: ShieldConfig): ShieldConfig => ({ ...cfg, trustedMaxFractionBps: undefined });
+function sumPerAsset(actions: ProposedTx[], cfg: ShieldConfig, grants: boolean): string | null {
+  const sums = new Map<string, ProposedTx>();
+  for (const tx of actions) {
+    const counts = TRANSFER_KINDS.has(tx.kind) || tx.kind === "bridge" || (tx.kind === "contract_call" && tx.amount > 0n) || (grants && LIMITED_GRANTS.has(tx.kind) && !tx.revoke);
+    if (!counts || tx.amount <= 0n || tx.asset.startsWith("nft:")) continue;
+    const k = canonAsset(tx.asset), p = sums.get(k);
+    sums.set(k, p ? { ...p, amount: p.amount + tx.amount, balance: larger(p.balance, tx.balance) } : tx);
+  }
+  for (const [, tx] of sums) { const over = overLimit(tx, cfg); if (over) return `in total, ${over}`; }
+  return null;
+}
+
+// The wallet wrappers call this once: a config with no amount limit at all must say so (`noAmountLimits: true`).
+export function requireAmountChoice(cfg: ShieldConfig): void {
+  if (cfg?.limits == null && cfg?.trustedMaxFractionBps == null && cfg?.noAmountLimits !== true) {
+    throw new TypeError("set `limits` (recommended) or `trustedMaxFractionBps`, or `noAmountLimits: true` to let a listed payee receive any amount");
+  }
 }
 
 // Session budgets, sized by the largest balance seen. `spend` records nothing when the cost does not fit.

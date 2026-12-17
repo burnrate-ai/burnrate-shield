@@ -16,7 +16,7 @@ const SHOP = A("b2"), EVIL = A("e6"), USDC = A("c3"), BOSS = A("ab");
 
 (async () => {
 const account = privateKeyToAccount(generatePrivateKey()), wallet = account.address;
-const config = (): ShieldConfig => ({ allowlist: new Set([SHOP]), authorities: new Set([BOSS]), maxFractionBps: 5000 });
+const config = (): ShieldConfig => ({ allowlist: new Set([SHOP]), authorities: new Set([BOSS]), maxFractionBps: 5000, noAmountLimits: true });
 let seen: string[] = [];
 const opts = (o: Partial<GuardOptions> = {}): GuardOptions => ({ config: config(), context: m => { seen.push(m); return { wallet, provenance: "user", nativeBalance: 10n ** 18n, chainId: 1, tokenBalances: { [USDC]: 1000n } }; }, ...o });
 const g = guardAccount(account, opts()), fee = { gas: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 1n, nonce: 0, type: "eip1559" as const };
@@ -70,7 +70,7 @@ equal("viem client: only the judged transactions were sent", sent.length, 2);
 const me = Keypair.generate(), shop = Keypair.generate().publicKey, evil = Keypair.generate().publicKey, other = Keypair.generate().publicKey, addr = me.publicKey.toBase58();
 const der = (seed: Uint8Array) => createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed.slice(0, 32)]), format: "der", type: "pkcs8" });
 const key = der(me.secretKey), signBytes = (x: Uint8Array) => Uint8Array.from(edSign(null, x, key)), good = (x: Uint8Array, s: Uint8Array) => verify(null, x, createPublicKey(key), s);
-const sopts = (o = {}) => ({ signBytes, config: { allowlist: new Set([shop.toBase58()]), maxFractionBps: 5000 }, context: () => ({ wallet: addr, provenance: "user", solBalance: 10n ** 9n }), ...o });
+const sopts = (o = {}) => ({ signBytes, config: { allowlist: new Set([shop.toBase58()]), maxFractionBps: 5000, noAmountLimits: true }, context: () => ({ wallet: addr, provenance: "user", solBalance: 10n ** 9n }), ...o });
 const recentBlockhash = Keypair.generate().publicKey.toBase58(), ix = (to: PublicKey, lamports: number) => SystemProgram.transfer({ fromPubkey: me.publicKey, toPubkey: to, lamports });
 const v0 = (to: PublicKey, n: number, payer = me.publicKey) => new VersionedTransaction(new TransactionMessage({ payerKey: payer, recentBlockhash, instructions: [ix(to, n)] }).compileToV0Message());
 const s = guardSolana(addr, sopts());

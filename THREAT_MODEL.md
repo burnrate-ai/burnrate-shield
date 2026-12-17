@@ -14,7 +14,7 @@ With the default config, an allowed request does not
 - give an allowance, permit or delegate to anyone outside `spenders` (or `allowlist` if you do not set it),
 - give control of the wallet to anyone outside `authorities`,
 - swap into a token outside `swapTokens`, or accept more loss than the limits,
-- send more than `limits` or `trustedMaxFractionBps` allow, if you set them.
+- send more than `limits` or `trustedMaxFractionBps` allow, if you set them (`limits` also cover approvals, permits and delegates, summed over the transaction).
 
 What cannot be decoded with certainty is refused.
 
@@ -35,7 +35,7 @@ Every field must come from a source the agent cannot write to. Leaving one out r
 | simulation result | your RPC node, for the exact same bytes | refused if a balance is missing | losses look smaller than they are | `evm simulation leaves a token out`, `sol balance before unknown` |
 | `quoteOut` | a price source other than the router | swap refused | losses look smaller than they are | `evm no usable quote` |
 | `chainId` | your config | request of any chain accepted | refused | `evm wrong chain` |
-| `state` | keep one per session | **no refusal:** duplicates, velocity, session totals, swap losses and fees are not tracked | limits reset | `first payment` / `same payment again` |
+| `state` | keep one per session | **no refusal:** duplicates, velocity, session totals, swap losses and fees are tracked only within one transaction | limits reset | `first payment` / `same payment again` |
 
 Sign `decision.request`, not the object you passed in. `guardAccount` (viem) and `guardSolana` do this for you and refuse every signing method they do not know.
 

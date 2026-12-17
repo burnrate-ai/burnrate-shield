@@ -1,7 +1,7 @@
 // Uniswap Universal Router: follows the money through execute(commands, inputs) and reduces it to ONE swap with a
 // guaranteed minimum output. Anything else is refused: unknown commands, commands allowed to fail, funds left in the
 // router (anyone can take those), payments to third parties, more than one input or output asset.
-import { decodeAbiParameters, decodeFunctionData, parseAbi, parseAbiParameters, type Hex } from "viem";
+import { decodeAbiParameters, decodeFunctionData, encodeAbiParameters, parseAbi, parseAbiParameters, type Hex } from "viem";
 
 export interface RouterSwap { tokenIn: string; tokenOut: string; amountIn: bigint; minOut: bigint; permits: { token: string; spender: string; amount: bigint }[] }
 const ABI = parseAbi(["function execute(bytes commands, bytes[] inputs, uint256 deadline)", "function execute(bytes commands, bytes[] inputs)"]);
@@ -10,11 +10,30 @@ const SENDER = "0x" + "0".repeat(39) + "1", ROUTER = "0x" + "0".repeat(39) + "2"
 const P = {
   v3: parseAbiParameters("address, uint256, uint256, bytes, bool"), v2: parseAbiParameters("address, uint256, uint256, address[], bool"), pay: parseAbiParameters("address, address, uint256"), two: parseAbiParameters("address, uint256"),
   v4: parseAbiParameters("bytes, bytes[]"), settle: parseAbiParameters("address, uint256, bool"),
+  // V4 swaps (v4-periphery IV4Router): exact input single / multi-hop, exact output single / multi-hop.
+  single: parseAbiParameters("((address, address, uint24, int24, address) key, bool zeroForOne, uint128 amount, uint128 limit, bytes hookData)"),
+  multi: parseAbiParameters("(address currency, (address, uint24, int24, address, bytes)[] path, uint128 amount, uint128 limit)"),
   permit: parseAbiParameters("((address token, uint160 amount, uint48 expiration, uint48 nonce) details, address spender, uint256 sigDeadline), bytes"),
 };
 const fail = (why: string): never => { throw new Error(`Universal Router: ${why}`); };
 const asset = (t: string) => t === ETH ? "native" : t.toLowerCase();
 const add = (m: Map<string, bigint>, k: string, n: bigint) => m.set(k, (m.get(k) ?? 0n) + n);
+// A V4 swap's currencies and, for an exact-input swap, its guaranteed minimum output. Read only if the bytes re-encode
+// exactly to the same layout, so a router version with another layout is never misread; null otherwise.
+function v4Swap(c: string, d: Hex): { input: string; output: string; min: bigint } | null {
+  try {
+    if (c === "06" || c === "08") {
+      const [p] = decodeAbiParameters(P.single, d) as any;
+      if (encodeAbiParameters(P.single, [p]).toLowerCase() !== d.toLowerCase()) return null;
+      const [c0, c1] = [asset(p.key[0]), asset(p.key[1])], [input, output] = p.zeroForOne ? [c0, c1] : [c1, c0];
+      return { input, output, min: c === "06" ? p.limit : 0n };
+    }
+    const [p] = decodeAbiParameters(P.multi, d) as any;
+    if (encodeAbiParameters(P.multi, [p]).toLowerCase() !== d.toLowerCase() || !p.path.length) return null;
+    const ends = [asset(p.currency), asset(p.path.at(-1)[0])];             // exact output paths run backwards
+    return c === "07" ? { input: ends[0], output: ends[1], min: p.limit } : { input: asset(p.path[0][0]), output: ends[0], min: 0n };
+  } catch { return null; }
+}
 
 export function readUniversalRouter(data: Hex, value: bigint, wallet: string, router: string, weth: string | undefined): RouterSwap {
   const { args } = decodeFunctionData({ abi: ABI, data }), commands = args[0].slice(2).match(/../g) ?? [], inputs = args[1];
@@ -31,22 +50,31 @@ export function readUniversalRouter(data: Hex, value: bigint, wallet: string, ro
     return n === ALL ? h : { min: n, exact: true };
   };
   const give = (recipient: string, asset: string, n: bigint, exact: boolean) => { if (to(recipient) === "wallet") add(got, asset, n); else keep(asset, n, exact); };
-  // Uniswap V4. The swap parameters differ between router versions, so they are NOT read: the settlement around them is
-  // enough. SETTLE_ALL reverts above its maximum, TAKE_ALL below its minimum, and the pool manager reverts if anything
-  // is left unsettled, whatever the swaps and their hooks did.
+  // Uniswap V4. SETTLE_ALL reverts above its maximum, TAKE_ALL below its minimum, and the pool manager reverts if
+  // anything is left unsettled, whatever the swaps and their hooks did. An exact-input swap also reverts below its own
+  // amountOutMinimum (measured after hook fees); that minimum is read only from a layout that re-encodes exactly, and it
+  // is credited to the next TAKE of that currency only if no later swap spends from it.
   const v4 = (d: Hex) => {
     const [actions, params] = decodeAbiParameters(P.v4, d), list = actions.slice(2).match(/../g) ?? [];
     if (list.length !== params.length) fail("V4 actions and parameters do not match");
+    const owed = new Map<string, bigint>();                 // currency -> what exact-input swaps are sure to have produced
+    const claim = (a: string) => { const n = owed.get(a) ?? 0n; owed.delete(a); return n; };
     const settle = (a: string, most: bigint, fromUser: boolean) => {
       if (fromUser && a !== "native") { if (most >= ALL) fail("bad amount"); add(spent, a, most); return; }
       const h = held.get(a) ?? fail(`uses ${a} it does not hold`); held.set(a, { min: h.min > most ? h.min - most : 0n, exact: false });      // it may use less
     };
     list.forEach((c, i) => {
-      if (["06", "07", "08", "09"].includes(c)) return;
+      if (["06", "07", "08", "09"].includes(c)) {
+        const s = v4Swap(c, params[i]);
+        if (!s) { owed.clear(); return; }
+        owed.delete(s.input);
+        if (s.min > 0n) add(owed, s.output, s.min);
+        return;
+      }
       if (c === "0c") { const [t, most] = decodeAbiParameters(P.two, params[i]); return settle(asset(t), most, true); }
       if (c === "0b") { const [t, n, user] = decodeAbiParameters(P.settle, params[i]); if (n === 0n && user) fail("an open-ended V4 settlement"); return settle(asset(t), n === 0n ? ALL : n, user); }
-      if (c === "0f") { const [t, least] = decodeAbiParameters(P.two, params[i]); add(got, asset(t), least); return; }
-      if (c === "0e") { const [t, r, n] = decodeAbiParameters(P.pay, params[i]); return give(r, asset(t), n, false); }              // n = 0: all of it, however little
+      if (c === "0f") { const [t, least] = decodeAbiParameters(P.two, params[i]), sure = claim(asset(t)); add(got, asset(t), least > sure ? least : sure); return; }
+      if (c === "0e") { const [t, r, n] = decodeAbiParameters(P.pay, params[i]), sure = claim(asset(t)); return give(r, asset(t), n === 0n ? sure : n, false); }  // n = 0: all of it
       fail(`V4 action 0x${c} is not supported`);
     });
   };

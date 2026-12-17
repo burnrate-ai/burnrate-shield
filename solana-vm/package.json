@@ -1,0 +1,9 @@
+{
+  "name": "burnrate-solana-vm",
+  "private": true,
+  "type": "module",
+  "description": "A local Solana VM (LiteSVM, Linux and macOS only) for vm-test.ts. Kept apart so that users of the package do not download it.",
+  "dependencies": {
+    "litesvm": "1.6.4"
+  }
+}

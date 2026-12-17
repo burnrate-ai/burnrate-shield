@@ -70,5 +70,42 @@
     "op": ">= to >",
     "code": "j.minOut >= quote! ? 0",
     "why": "At equality the formula gives 0 as well."
+  },
+  {
+    "file": "shield.ts",
+    "op": "> to >=",
+    "code": "LIMITED_GRANTS.has(tx.kind) && !tx.revoke && tx.amount > 0n",
+    "why": "A grant of zero: overLimit never refuses an amount of 0, and recording 0 changes no total."
+  },
+  {
+    "file": "shield.ts",
+    "op": "> to >=",
+    "code": "const counts = TRANSFER_KINDS",
+    "why": "A contract call of 0 is skipped by the amount check on the next line anyway."
+  },
+  {
+    "file": "shield.ts",
+    "op": "<= to <",
+    "code": "if (!counts || tx.amount <= 0n",
+    "why": "Adding an amount of 0 changes no sum."
+  },
+  {
+    "file": "shield.ts",
+    "op": "|| to &&",
+    "code": "if (!counts || tx.amount <= 0n",
+    "nth": 1,
+    "why": "An NFT action counted anyway is ignored by overLimit, which returns null for nft: assets."
+  },
+  {
+    "file": "universal-router.ts",
+    "op": "> to >=",
+    "code": "if (s.min > 0n) add(owed",
+    "why": "Adding a minimum of 0 changes nothing."
+  },
+  {
+    "file": "universal-router.ts",
+    "op": "> to >=",
+    "code": "least > sure ? least : sure",
+    "why": "The two values are equal when the branch differs."
   }
 ]

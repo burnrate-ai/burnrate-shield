@@ -2,7 +2,7 @@
 // the wrapped account only; the original must stay out of its reach. Fees that a viem wallet client fills in are
 // already part of the request here, so the fee caps see them.
 import type { LocalAccount } from "viem";
-import { newState, type Decision, type ShieldConfig, type ShieldState } from "./shield.js";
+import { newState, requireAmountChoice, type Decision, type ShieldConfig, type ShieldState } from "./shield.js";
 import { inspectEvmAuthorization, inspectEvmTx, inspectEvmTypedData, type EvmContext } from "./evm-adapter.js";
 import { readable, refuse, ShieldRefusal } from "./refusal.js";
 
@@ -16,6 +16,7 @@ export interface GuardOptions {
 
 export function guardAccount(account: LocalAccount, opts: GuardOptions): LocalAccount {
   if (account.type !== "local") throw new TypeError("guardAccount wraps local accounts only");
+  requireAmountChoice(opts.config);
   const state = opts.state ?? newState(0n);
   const ctx = async (method: string): Promise<EvmContext> => {
     const c = await opts.context(method);
@@ -26,7 +27,9 @@ export function guardAccount(account: LocalAccount, opts: GuardOptions): LocalAc
   const guarded: Record<string, unknown> = {
     address: account.address, publicKey: account.publicKey, source: account.source, type: "local",
     ...(account.nonceManager && { nonceManager: account.nonceManager }),
-    async signTransaction(tx: any, o?: any) { return account.signTransaction(approved(inspectEvmTx(tx, await ctx("signTransaction"), opts.config, state)), o); },
+    // The caller's options (a custom `serializer`) are NOT passed on: a serializer could sign a different transaction
+    // from the one judged. The default serializer signs exactly the request the Shield returned.
+    async signTransaction(tx: any) { return account.signTransaction(approved(inspectEvmTx(tx, await ctx("signTransaction"), opts.config, state))); },
     async signTypedData(td: any) { return account.signTypedData(approved(inspectEvmTypedData(td, await ctx("signTypedData"), opts.config, state))); },
     async signMessage({ message }: { message: unknown }) {
       if (!readable(message) || opts.allowMessage?.(message) !== true) refuse("this message is not one the owner allows");

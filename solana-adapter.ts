@@ -205,8 +205,9 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
     if (p === TOKEN || p === TOKEN22) {
       const held = (a: string) => (known.get(a)?.amount ?? 0n) + (added.get(a) ?? 0n);
       const delegate = (to: string) => {                  // same rule as an EVM approval: never more than the account holds
-        if (uint(d, 1, 8) > held(acc(0))) throw new Error("delegated amount exceeds the known balance of the token account");
-        handover("spl_delegate", to, asset(acc(0)));
+        const n = uint(d, 1, 8);
+        if (n > held(acc(0))) throw new Error("delegated amount exceeds the known balance of the token account");
+        out.push({ kind: "spl_delegate", to, asset: asset(acc(0)), amount: n, balance: held(acc(0)), provenance });
       };
       const ownerOf = (a: string) => known.get(a)?.owner ?? a;
       const move = (src: string, dst: string, amount: bigint, mint?: string) => {
@@ -231,7 +232,9 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
           const s = known.get(acc(0));
           if (!s || (WSOL.has(s.mint) && s.amount == null)) throw new Error(`token account ${acc(0)} was not resolved`);
           const lamports = (p === TOKEN22 ? RENT22 : RENT) + (WSOL.has(s.mint) ? s.amount! + (added.get(acc(0)) ?? 0n) : 0n);
-          if (ownerOf(acc(1)) === wallet) { credit(acc(1), lamports); continue; }    // into another account of the wallet
+          // Into another account of the wallet: the SOL lands as that account's lamports, NOT as its tokens (even a wSOL
+          // account counts them only after SyncNative). Credit nothing, so no balance looks larger than it is.
+          if (ownerOf(acc(1)) === wallet) continue;
           out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: lamports, ...sol, balance: ctx.solBalance + lamports });
           continue;
         }

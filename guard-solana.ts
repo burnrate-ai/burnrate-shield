@@ -1,7 +1,7 @@
 // Wraps an ed25519 signer so that EVERY Solana signature goes through Burnrate Shield or is refused. Works on serialized
 // transactions (legacy and v0), so it needs no particular client library:
 //   web3.js: VersionedTransaction.deserialize(await guarded.signTransaction(tx.serialize()))
-import { newState, type ShieldConfig, type ShieldState } from "./shield.js";
+import { newState, requireAmountChoice, type ShieldConfig, type ShieldState } from "./shield.js";
 import { inspectSolanaTx, parseSolanaTransaction, type SolanaContext } from "./solana-adapter.js";
 import { readable, refuse, ShieldRefusal } from "./refusal.js";
 
@@ -15,6 +15,7 @@ export interface SolanaGuardOptions {
 }
 
 export function guardSolana(address: string, opts: SolanaGuardOptions) {
+  requireAmountChoice(opts.config);
   const state = opts.state ?? newState(0n);
   const judge = async (raws: (string | Uint8Array)[], method: string) => {
     const ctx = await opts.context(method);

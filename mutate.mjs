@@ -12,10 +12,10 @@ import { fileURLToPath } from "node:url";
 const ROOT = dirname(fileURLToPath(import.meta.url)), OUT = join(ROOT, "mutants");
 const opt = (k, d) => process.argv.find(a => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? d;
 const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts").split(",");
-const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge"], "evm-adapter.ts": ["edge", "decoder", "guard", "router"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router"], "universal-router.ts": ["router"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated"] };
-const OTHER = ["chains", "audit", "guard", "decoder"];
+const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review"], "universal-router.ts": ["router", "review"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated"] };
+const OTHER = ["chains", "audit", "guard", "decoder", "review"];
 const COPY = ["shield", "evm-adapter", "solana-adapter", "starknet-adapter", "near-adapter", "aptos-adapter", "price-guard", "jupiter", "guard-viem", "guard-solana", "refusal", "test-util",
-  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test"].map(f => f + ".ts").concat("package.json", "fork/universal.ts");
+  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test", "review-test"].map(f => f + ".ts").concat("package.json", "fork/universal.ts");
 const OPS = [
   [">= to >", />=/g, ">"], ["> to >=", /(?<![=>-])>(?![=>])/g, ">="], ["< to <=", /(?<![=<])<(?![=<])/g, "<="], ["<= to <", /<=/g, "<"],
   ["=== to !==", /===/g, "!=="], ["!== to ===", /!==/g, "==="], ["== to !=", /(?<![=!<>])==(?!=)/g, "!="], ["!= to ==", /!=(?!=)/g, "=="],
