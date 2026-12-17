@@ -74,12 +74,6 @@
   {
     "file": "shield.ts",
     "op": "> to >=",
-    "code": "LIMITED_GRANTS.has(tx.kind) && !tx.revoke && tx.amount > 0n",
-    "why": "A grant of zero: overLimit never refuses an amount of 0, and recording 0 changes no total."
-  },
-  {
-    "file": "shield.ts",
-    "op": "> to >=",
     "code": "const counts = TRANSFER_KINDS",
     "why": "A contract call of 0 is skipped by the amount check on the next line anyway."
   },
