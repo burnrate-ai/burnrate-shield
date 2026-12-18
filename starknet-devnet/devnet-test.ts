@@ -27,9 +27,11 @@ async function rpc(method: string, params: unknown): Promise<any> {
   for (let i = 0; ; i++) {
     try {
       const r: any = await (await fetch(URL_, { signal: AbortSignal.timeout(180000), method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json();
-      if (r.error) throw Object.assign(new Error(`${method}: ${JSON.stringify(r.error).slice(0, 400)}`), { rpc: true });
+      // the fork reads state lazily from a public RPC, which may answer 429: that is retried, not a result
+      const busy = r.error && /forking origin|Too Many Requests/.test(JSON.stringify(r.error));
+      if (r.error) throw Object.assign(new Error(`${method}: ${JSON.stringify(r.error).slice(0, 400)}`), { rpc: !busy });
       return r.result;
-    } catch (e) { if ((e as any).rpc || i >= 4) throw e; await new Promise(r => setTimeout(r, 2000 * (i + 1))); }
+    } catch (e) { if ((e as any).rpc || i >= 8) throw e; await new Promise(r => setTimeout(r, 3000 * (i + 1))); }
   }
 }
 // devnet --seed 42: the predeployed OpenZeppelin accounts
