@@ -137,5 +137,23 @@
     "op": "> to >=",
     "code": "from.balance + (q != null && q > f.held ? q : f.held)",
     "why": "At equality both add the same amount."
+  },
+  {
+    "file": "starknet-adapter.ts",
+    "op": ">= to >",
+    "code": "s.minOut >= quote! ? 0",
+    "why": "At equality the formula gives 0 as well."
+  },
+  {
+    "file": "starknet-adapter.ts",
+    "op": "> to >=",
+    "code": "quote != null && quote > op.minOut ? quote : op.minOut",
+    "why": "The two values are equal when the branch differs."
+  },
+  {
+    "file": "starknet-adapter.ts",
+    "op": "< to <=",
+    "code": "if (c.at < swap.at)",
+    "why": "A call is either a swap or a clear, so a clear and the swap that produces its token never have the same index."
   }
 ]

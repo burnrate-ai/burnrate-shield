@@ -3,7 +3,7 @@
 //   node mutate.mjs 240 [seed]            a random sample
 //   options: --min=90 (exit 1 below this score), --files=shield.ts,evm-adapter.ts
 // Mutants listed in mutants-equivalent.json are skipped: each entry says why the behaviour cannot change.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -11,11 +11,13 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(fileURLToPath(import.meta.url)), OUT = join(ROOT, "mutants");
 const opt = (k, d) => process.argv.find(a => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? d;
-const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts").split(",");
-const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review", "review2", "review3"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review", "review2", "review3"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review", "review2", "review3"], "universal-router.ts": ["router", "review", "review3"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated", "review2"] };
+const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts,starknet-hash.ts,starknet-swaps.ts").split(",");
+const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review", "review2", "review3"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review", "review2", "review3"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review", "review2", "review3"], "universal-router.ts": ["router", "review", "review3"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated", "review2"],
+  "starknet-adapter.ts": ["starknet", "chains", "audit", "starknet-corpus"], "starknet-hash.ts": ["starknet", "starknet-corpus"], "starknet-swaps.ts": ["starknet", "starknet-corpus"] };
 const OTHER = ["chains", "audit", "guard", "decoder", "review", "review2", "review3"];
 const COPY = ["shield", "evm-adapter", "solana-adapter", "starknet-adapter", "near-adapter", "aptos-adapter", "price-guard", "jupiter", "guard-viem", "guard-solana", "refusal", "test-util",
-  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test", "review-test", "review2-test", "review3-test"].map(f => f + ".ts").concat("package.json", "fork/universal.ts");
+  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test", "review-test", "review2-test", "review3-test",
+  "starknet-hash", "starknet-swaps", "starknet-test", "starknet-corpus-test", "starknet-corpus-lib"].map(f => f + ".ts").concat("package.json", "fork/universal.ts", ...readdirSync(join(ROOT, "corpus")).filter(f => f.startsWith("starknet-")).map(f => "corpus/" + f));
 const OPS = [
   [">= to >", />=/g, ">"], ["> to >=", /(?<![=>-])>(?![=>])/g, ">="], ["< to <=", /(?<![=<])<(?![=<])/g, "<="], ["<= to <", /<=/g, "<"],
   ["=== to !==", /===/g, "!=="], ["!== to ===", /!==/g, "==="], ["== to !=", /(?<![=!<>])==(?!=)/g, "!="], ["!= to ==", /!=(?!=)/g, "=="],
@@ -42,7 +44,7 @@ for (const file of TARGETS) readFileSync(join(ROOT, file), "utf8").replace(/\r\n
   } }
 });
 const live = sites.filter(m => !isEquivalent(m));
-const stale = TARGETS.length === 12 ? equivalent.filter((_, i) => !excused.has(i)) : [];
+const stale = TARGETS.length === 14 ? equivalent.filter((_, i) => !excused.has(i)) : [];
 for (const e of stale) console.log(`STALE entry in mutants-equivalent.json: ${e.file} | ${e.op} | ${e.code}`);
 const picked = live.map(m => [rnd(), m]).sort((a, b) => a[0] - b[0]).slice(0, size).map(x => x[1]);
 console.log(`${sites.length} sites, ${sites.length - live.length} recorded as equivalent, ${picked.length} tested${all ? "" : `, seed ${seed0}`}`);
@@ -61,7 +63,7 @@ async function kill(m, dir) {
 }
 rmSync(OUT, { recursive: true, force: true });
 const workers = Math.max(1, Math.min(availableParallelism() - 1, 12)), dirs = Array.from({ length: workers }, (_, k) => join(OUT, `w${k}`));
-for (const d of dirs) { mkdirSync(join(d, "fork"), { recursive: true }); for (const f of COPY) cpSync(join(ROOT, f), join(d, f)); }
+for (const d of dirs) { mkdirSync(join(d, "fork"), { recursive: true }); mkdirSync(join(d, "corpus"), { recursive: true }); for (const f of COPY) cpSync(join(ROOT, f), join(d, f)); }
 const base = await kill(null, dirs[0]); if (base) { console.log(`the unmodified code fails ${base}-test.ts`); process.exit(1); }
 const stat = {}, survived = []; let i = 0;
 await Promise.all(dirs.map(async dir => { while (i < picked.length) {

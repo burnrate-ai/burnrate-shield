@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 (2026-12-18)
+
+Starknet: the adapter now judges the transaction that is signed, reads the common DEX swaps, and is checked against real mainnet transactions and by execution on a devnet forked from mainnet.
+
+Added:
+
+- `inspectStarknetInvoke(tx, ctx, cfg, state)`: takes an INVOKE v3 (or v1) transaction as it will be signed, decodes the calls from the account's `__execute__` calldata (Cairo 1 layout, or the legacy Cairo 0 layout with `cairoVersion: 0`), and returns `hash`, the transaction hash to sign, and `request`, the frozen copy that was judged. The hash is computed here (Poseidon for v3 including the L1 data gas bound and SNIP-36 `proof_facts` when present, Pedersen for v1) with `@scure/starknet` 2.4.0 (MIT, pinned). A given `transaction_hash` that differs is refused. The sender must be the account; `paymaster_data`, `account_deployment_data`, `proof_facts`, L2 data availability, query versions and DECLARE / DEPLOY_ACCOUNT are refused. The most the transaction can pay (every resource bound at its price plus the tip) must be under `maxFee` (default 20 STRK; 0.01 ETH for v1) and fits a session fee budget.
+- Swaps on the routers in `routers` (`STARKNET_ROUTERS`, read from the deployed classes on mainnet): AVNU `multi_route_swap` and `swap_exact_token_to` (an integrator fee is a payment to its recipient), Ekubo routers v2 and v3 (input transferred to the router, `swap` / `multihop_swap` / `multi_multihop_swap`, `clear_minimum` / `clear` / `clear_minimum_to_recipient`, `expires`), JediSwap v1 and 10KSwap, and JediSwap v2 single-pool swaps. They follow the swap rules of the other chains: output in `swapTokens`, minimum judged against `quoteOut`, proceeds to anyone but the wallet are a payment, `maxSwapFractionBps`, `maxSwapLossBps`, `limitSwaps`. Proceeds left in an Ekubo router, a clear before its swap, a deposit no swap spends, and two clears of one output not both to the wallet are refused.
+- `bridgeTokens`: the L2 token a StarkGate bridge burns, so its balance and `limits` apply to the withdrawal.
+- `starknet-corpus-test.ts`: 1,802 real Starknet mainnet transactions (827 = every successful INVOKE of 400 recent blocks, 788 selected AVNU and Ekubo swaps, StarkGate withdrawals, approvals, USDC/USDT/ETH transfers and account upgrades, 187 v1 transactions from block 1,400,000) replayed offline against their receipts. The computed hash equals the mainnet hash for all 1,802. 609 are read completely (no undecoded call or account self-call): 11.9% of the unselected sample (most of it is bots, oracles, games and outside executions), 64.3% of the selected set, 2.1% of the v1 set. For those 609, 0 differences the decoded actions do not explain (wallet losses, payments, allowances, and 469 swap payouts checked against their minimum; 37 of those swaps name no minimum and are refused by the swap rules). `starknet-corpus-fetch.ts` rebuilds the files from a public RPC.
+- `npm run test:starknet-devnet` (new CI job): starknet-devnet 0.12.0 in Docker, forked from mainnet at block 19,700,000, with the real STRK, ETH and USDC contracts, Ekubo routers and pools and the AVNU exchange. Random multicalls from a hostile menu are judged; allowed ones are signed by their `hash` and executed; a thief then takes every allowance it holds and everything left in the Ekubo routers.
+- `starknet-test.ts` (offline, 261 checks): hash and fee fields, calldata layouts and length tricks, selectors, hidden transfers, allowances and transfer_from to strangers, swaps with wrong recipients or minimums, upgrades and signer changes.
+
+Changed (breaking for the Starknet adapter):
+
+- An undecoded call is allowed only if its contract is in the new `contracts` list (and in `allowlist`); being an allowlisted payee is no longer enough, as on EVM.
+- Calls the adapter reads must have exactly their arguments (`transfer` 3 felts, `transfer_from` 4, ...), u256 halves must be below 2^128, and a call given by its selector is read as the function it names.
+- "experimental" is dropped for Starknet only; NEAR and Aptos still read a description of the call.
+
+Not covered: outside executions (SNIP-9, used by paymasters and gasless relayers) are refused, not decoded; JediSwap v2 path swaps, other aggregators and lending or staking calls are unknown calls; a Cairo policy component that enforces the rules inside the account is not built.
+
+Mutation testing with `--all` (now including the three Starknet files): 1,518 of 1,518 non-equivalent mutants killed; 264 of them in the Starknet files, whose 3 equivalent mutants are listed with reasons.
+
 ## 0.3.2 (2026-12-17)
 
 Fewer refusals of ordinary actions, from a re-score of 0.3.1 that found no way to move funds. Nothing that was refused for a reason is allowed now; each new reading refuses what it cannot prove harmless.

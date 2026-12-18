@@ -98,7 +98,8 @@ t("starknet: escape_owner refused", sn([{ contractAddress: ACC, entrypoint: "esc
 t("starknet: execute_from_outside_v2 refused", sn([{ contractAddress: ACC, entrypoint: "execute_from_outside_v2", calldata: [] }]).allow, false);
 t("starknet: read-only self call ignored", sn([{ contractAddress: ACC, entrypoint: "get_public_key", calldata: [] }]).allow, true);
 t("starknet: unknown router call refused (strict)", sn([{ contractAddress: "0xr0", entrypoint: "swap", calldata: [] }]).allow, false);
-t("starknet: unknown call to allowlisted contract allowed", sn([{ contractAddress: "0x0BEEF", entrypoint: "deposit", calldata: [] }]).allow, true);
+t("starknet: unknown call to an allowlisted payee refused (0.4.0: the owner lists contracts apart)", sn([{ contractAddress: "0x0BEEF", entrypoint: "deposit", calldata: [] }]).allow, false);
+t("starknet: unknown call to a listed, allowlisted contract allowed", inspectStarknet([{ contractAddress: "0x0BEEF", entrypoint: "deposit", calldata: [] }], { account: ACC, balances: {}, contracts: ["0xbeef"], provenance: "user" }, scfg(), newState(1000n)).allow, true);
 t("starknet: transfer to padded form of an allowlisted payee allowed", sn([{ contractAddress: USDC, entrypoint: "transfer", calldata: ["0x0000dead", 10, 0] }]).allow, true);
 t("starknet: approve(attacker, 0) = revoke allowed", sn([{ contractAddress: USDC, entrypoint: "approve", calldata: ["0xa77", 0, 0] }]).allow, true);
 t("starknet: approve(attacker, 0) on a listed balance not named as an ERC-20 is not a revoke", inspectStarknet([{ contractAddress: "0x5555", entrypoint: "approve", calldata: ["0xbad", 0, 0] }],
