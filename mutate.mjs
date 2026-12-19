@@ -11,13 +11,14 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(fileURLToPath(import.meta.url)), OUT = join(ROOT, "mutants");
 const opt = (k, d) => process.argv.find(a => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? d;
-const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts,starknet-hash.ts,starknet-swaps.ts").split(",");
+const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts,starknet-hash.ts,starknet-swaps.ts,starknet-lending.ts,starknet-snip12.ts").split(",");
 const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review", "review2", "review3"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review", "review2", "review3"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review", "review2", "review3"], "universal-router.ts": ["router", "review", "review3"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated", "review2"],
-  "starknet-adapter.ts": ["starknet", "chains", "audit", "starknet-corpus"], "starknet-hash.ts": ["starknet", "starknet-corpus"], "starknet-swaps.ts": ["starknet", "starknet-corpus"] };
+  "starknet-adapter.ts": ["starknet", "starknet-protocols", "starknet-messages", "chains", "audit", "starknet-corpus"], "starknet-hash.ts": ["starknet", "starknet-messages", "starknet-corpus"],
+  "starknet-swaps.ts": ["starknet", "starknet-protocols", "starknet-corpus"], "starknet-lending.ts": ["starknet-protocols", "starknet-corpus"], "starknet-snip12.ts": ["starknet-messages", "starknet-corpus"] };
 const OTHER = ["chains", "audit", "guard", "decoder", "review", "review2", "review3"];
 const COPY = ["shield", "evm-adapter", "solana-adapter", "starknet-adapter", "near-adapter", "aptos-adapter", "price-guard", "jupiter", "guard-viem", "guard-solana", "refusal", "test-util",
   "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test", "review-test", "review2-test", "review3-test",
-  "starknet-hash", "starknet-swaps", "starknet-test", "starknet-corpus-test", "starknet-corpus-lib"].map(f => f + ".ts").concat("package.json", "fork/universal.ts", ...readdirSync(join(ROOT, "corpus")).filter(f => f.startsWith("starknet-")).map(f => "corpus/" + f));
+  "starknet-hash", "starknet-swaps", "starknet-lending", "starknet-snip12", "starknet-test", "starknet-protocols-test", "starknet-messages-test", "starknet-corpus-test", "starknet-corpus-lib"].map(f => f + ".ts").concat("package.json", "fork/universal.ts", ...readdirSync(join(ROOT, "corpus")).filter(f => f.startsWith("starknet-")).map(f => "corpus/" + f));
 const OPS = [
   [">= to >", />=/g, ">"], ["> to >=", /(?<![=>-])>(?![=>])/g, ">="], ["< to <=", /(?<![=<])<(?![=<])/g, "<="], ["<= to <", /<=/g, "<"],
   ["=== to !==", /===/g, "!=="], ["!== to ===", /!==/g, "==="], ["== to !=", /(?<![=!<>])==(?!=)/g, "!="], ["!= to ==", /!=(?!=)/g, "=="],
@@ -44,14 +45,14 @@ for (const file of TARGETS) readFileSync(join(ROOT, file), "utf8").replace(/\r\n
   } }
 });
 const live = sites.filter(m => !isEquivalent(m));
-const stale = TARGETS.length === 14 ? equivalent.filter((_, i) => !excused.has(i)) : [];
+const stale = TARGETS.length === 16 ? equivalent.filter((_, i) => !excused.has(i)) : [];
 for (const e of stale) console.log(`STALE entry in mutants-equivalent.json: ${e.file} | ${e.op} | ${e.code}`);
 const picked = live.map(m => [rnd(), m]).sort((a, b) => a[0] - b[0]).slice(0, size).map(x => x[1]);
 console.log(`${sites.length} sites, ${sites.length - live.length} recorded as equivalent, ${picked.length} tested${all ? "" : `, seed ${seed0}`}`);
 
 const run = (cwd, test) => new Promise(done => {
   const p = spawn(process.execPath, ["--import", "tsx", `${test}-test.ts`], { cwd, stdio: "ignore", env: { ...process.env, BURNRATE_FUZZ: "400" } });
-  const timer = setTimeout(() => p.kill(), 120000);
+  const timer = setTimeout(() => p.kill(), test === "starknet-corpus" ? 900000 : 120000);   // the corpus replays 10,000 transactions
   p.on("close", code => { clearTimeout(timer); done(code); });
 });
 async function kill(m, dir) {

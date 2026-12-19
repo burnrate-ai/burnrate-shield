@@ -37,11 +37,18 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm ci
-      # a devnet forked from Starknet mainnet at a pinned block; state is read lazily from a public RPC (no key)
+      # a devnet forked from Starknet mainnet at a pinned block. The state it reads from its origin is answered from a recorded
+      # file (starknet-devnet/origin.ts replay), so this job needs no RPC; a request that was not recorded fails the job.
+      # The same test against a public RPC runs weekly in starknet-live.yml.
+      - run: nohup npx tsx starknet-devnet/origin.ts replay > origin.log 2>&1 &
+      - run: for i in $(seq 30); do curl -sf localhost:9545/ && exit 0; sleep 1; done; exit 1
       - run: >
-          docker run -d --name devnet -p 5050:5050 shardlabs/starknet-devnet-rs:0.12.0
-          --seed 42 --accounts 3 --initial-balance 1000000000000000000000000
-          --fork-network https://starknet-rpc.publicnode.com --fork-block 19700000 --fork-upstream-caching true
+          docker run -d --name devnet --network host shardlabs/starknet-devnet-rs:0.12.0
+          --seed 42 --accounts 3 --initial-balance 1000000000000000000000000 --start-time 1797600740
+          --fork-network http://127.0.0.1:9545 --fork-block 19700000
       - run: for i in $(seq 60); do curl -sf -X POST -H 'content-type:application/json' -d '{"jsonrpc":"2.0","id":1,"method":"starknet_chainId","params":[]}' localhost:5050/rpc && exit 0; sleep 2; done; exit 1
       - run: npm run test:starknet-devnet
-        env: { BURNRATE_FUZZ: "100" }
+        env: { BURNRATE_FUZZ: "100", BURNRATE_SEEDS: "20261218,7,8" }
+      - run: curl -s localhost:9545/ | tee /dev/stderr | grep -q '"misses":0'
+      - if: failure()
+        run: cat origin.log | tail -50

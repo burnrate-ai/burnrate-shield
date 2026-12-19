@@ -3,7 +3,7 @@
 > **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
 
 
-![version](https://img.shields.io/badge/version-0.4.0-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
+![version](https://img.shields.io/badge/version-0.4.1-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
@@ -107,17 +107,38 @@ if (d.allow) signature = account.signer.sign(d.hash);   // sign d.hash, the hash
 ```
 
 - It decodes the calls from the account's `__execute__` calldata (Cairo 1 layout by default, `cairoVersion: 0` for the legacy one) and refuses calldata that is longer or shorter than the calls it announces, Cairo 0 slices that overlap or leave gaps, felts outside the field and u256 halves of 2^128 or more. A call named by its selector is read as the function it is.
-- It computes the transaction hash (Poseidon for v3 with the L1 data gas bound, and the SNIP-36 `proof_facts` when present; Pedersen for v1) with `@scure/starknet`. A `transaction_hash` that differs is refused. On 1,802 real mainnet transactions the computed hash is the one mainnet reports for every one.
+- It computes the transaction hash (Poseidon for v3 with the L1 data gas bound, and the SNIP-36 `proof_facts` when present; Pedersen for v1) with `@scure/starknet`. A `transaction_hash` that differs is refused. On 10,244 real mainnet transactions the computed hash is the one mainnet reports for every one.
 - Outside the calls: the sender must be `account`, the nonce `nonce` if you give it, `paymaster_data`, `account_deployment_data`, `proof_facts` and L2 data availability are refused, and the most the transaction can pay (every resource bound at its price, plus the tip) must be under `maxFee` (default 20 STRK for v3, 0.01 ETH for v1) and fits a session fee budget (`maxSessionFee`, default a fifth of the STRK or ETH balance).
-- Calls: ERC-20 `transfer`, `transfer_from`, `approve`, `increase_allowance`, `decrease_allowance` (exact argument counts); account `upgrade` / `replace_class` (set_code) and every other self-call (signer, guardian and owner changes, `execute_from_outside*`, session keys) as a handover; StarkGate withdrawals (`bridgeContracts`, and `bridgeTokens` so the burned token's `limits` apply).
-- Swaps on the routers in `routers`, read from their deployed classes on mainnet: AVNU `multi_route_swap` / `swap_exact_token_to` (with its integrator fee as a payment), Ekubo routers v2 and v3 (deposit, `swap` / `multihop_swap` / `multi_multihop_swap`, `clear_minimum` / `clear`; proceeds left in the router or cleared to someone else are refused), JediSwap v1 and 10KSwap (Uniswap V2 style) and JediSwap v2 single-pool swaps. They go through the same swap rules as on EVM and Solana: the output must be in `swapTokens`, the minimum is judged against your `quoteOut`, proceeds to anyone but the wallet are a payment, and `maxSwapFractionBps`, `maxSwapLossBps` and `limitSwaps` apply. An allowance for a listed router is marked `router` like on EVM.
+- Calls: ERC-20 `transfer`, `transfer_from`, `approve`, `increase_allowance`, `decrease_allowance` (exact argument counts); account `upgrade` / `replace_class` (set_code) and every other self-call in a transaction (signer, guardian and owner changes, `execute_from_outside*`, session keys) as a handover; StarkGate withdrawals (`bridgeContracts`, and `bridgeTokens` so the burned token's `limits` apply).
+- Swaps on the routers in `routers`, read from their deployed classes on mainnet: AVNU `multi_route_swap` / `swap_exact_token_to` (with its integrator fee as a payment), Ekubo routers v2 and v3 (deposit, `swap` / `multihop_swap` / `multi_multihop_swap`, `clear_minimum` / `clear`; proceeds left in the router or cleared to someone else are refused), JediSwap v1 and 10KSwap (Uniswap V2 style) and JediSwap v2 single-pool and path swaps. They go through the same swap rules as on EVM and Solana: the output must be in `swapTokens`, the minimum is judged against your `quoteOut`, proceeds to anyone but the wallet are a payment, and `maxSwapFractionBps`, `maxSwapLossBps` and `limitSwaps` apply. An allowance for a listed router is marked `router` like on EVM.
+- Lending and staking (0.4.1) on the contracts you list: Vesu V2 pools (`vesuPools`), Vesu vTokens (`vTokens`, vToken -> asset) and STRK delegation pools (`stakingPools`, pool -> token). A deposit into the wallet's own position is read as a swap into it with no loss (`maxSwapFractionBps`, default 50%, and `limitSwaps` apply); a deposit into someone else's position, a withdrawal or redemption to anyone but the wallet and adding to another member's stake are payments; `modify_delegation` (someone else may withdraw or borrow from the position) is a handover; staking rewards to anyone but the wallet need the address in `allowlist`. Borrowing needs `allowBorrow: true`. Vesu V1, Nostra (paused since its September 2026 exploit), zkLend (closed) and Fibrous are not read.
 - Any other call is a `contract_call`: allowed only if you list the contract in `contracts` and in `allowlist` (being a listed payee is not enough).
+
+Messages that hand the account's power to someone else (0.4.1). Each returns the hash to sign, computed here:
+
+```ts
+// an outside execution (SNIP-9) a relayer or paymaster will submit; its calls run as the account
+const o = inspectStarknetOutsideExecution({ caller, nonce, execute_after, execute_before, calls }, {
+  ...ctx, chainId: "SN_MAIN", now: clockSeconds(), callers: [PAYMASTER_FORWARDER] /* or "ANY_CALLER" */, maxWindow: 3600,
+}, cfg, state);
+if (o.allow) signature = account.signer.sign(o.hash);   // SNIP-12 revision 1 (v2) or 0 (version: 1)
+
+// session grants: the owner signs `hash`; a session is judged by the worst call it allows
+inspectStarknetArgentSession({ expiresAt, allowedMethods, metadata, sessionKeyGuid }, { ...ctx, chainId, now }, cfg, state);
+inspectStarknetBraavosSession({ version: 2, sessionPubKey, executeAfter, executeBefore, gasLimit, allowedMethods, spendingLimits }, { ...ctx, chainId, now }, cfg, state);
+// a transaction under a session: the session key signs `hash`
+inspectStarknetArgentSessionInvoke(tx, session, { ...txCtx, now, cacheOwnerGuid }, cfg, state);
+inspectStarknetBraavosSessionInvoke(tx, session, { ...txCtx, now }, cfg, state);
+```
+
+- Outside executions: the calls are judged like a transaction's; the caller must be in `callers`, the window must end within `maxWindow` of your clock, and a nonce is signed once per session (and must be unused if you pass `nonceUnused`).
+- Session grants: a session key may call an allowed method with any arguments until the session ends, so the grant is allowed only for methods of contracts in `contracts` that the adapter does not read, and (Braavos v2) token transfers and approvals whose recipient a calldata validation pins and whose token has a spending limit, counted as a payment or allowance of that whole limit. A session lasts at most `maxSessionSeconds` (default one day). Argent's metadata limits are enforced by Argent's guardian, not by the account; the Shield does not rely on them.
 
 `inspectStarknet(calls, ctx, cfg, state)` still judges a `calls[]` array with the same rules; it trusts you to sign exactly those calls, so prefer the transaction form.
 
-Not covered: outside executions (SNIP-9 `execute_from_outside` typed data, used by paymasters and gasless relayers) are refused, not decoded; JediSwap v2 path swaps, other aggregators and lending or staking protocols are unknown calls; DECLARE and DEPLOY_ACCOUNT are refused; a Cairo policy component that enforces the rules inside the account is not built (the Shield runs before signing, off chain).
+Not covered: Argent 0.4 sessions, Braavos gas-sponsored sessions and the draft session-key SNIP (their grants stay refused); outside executions signed by an account whose own message format differs from SNIP-9; aggregators other than AVNU and lending protocols other than Vesu V2 are unknown calls; DECLARE and DEPLOY_ACCOUNT are refused; a Cairo policy component that enforces the rules inside the account is not built (the Shield runs before signing, off chain).
 
-How it is checked: `starknet-test.ts` (offline: hidden transfers in a multicall, allowances and transfer_from to strangers, swap proceeds to strangers, missing minimums, upgrades and signer changes, calldata-length tricks, hash mismatches), `starknet-corpus-test.ts` (real mainnet transactions against their receipts, offline), `npm run test:starknet-devnet` (execution on a devnet forked from mainnet) and mutation testing. See [Tests](#tests).
+How it is checked: `starknet-test.ts`, `starknet-protocols-test.ts` and `starknet-messages-test.ts` (offline: hidden transfers in a multicall, allowances and transfer_from to strangers, swap proceeds to strangers, missing minimums, upgrades and signer changes, calldata-length tricks, hash mismatches, lending positions of others, staking rewards to strangers, outside executions with open callers or long windows, sessions wider than the rules), `starknet-corpus-test.ts` (10,244 real mainnet transactions against their receipts, and the outside-execution and session hashes against mainnet signatures and events, offline), `npm run test:starknet-devnet` (execution on a devnet forked from mainnet, from a recorded origin) and mutation testing. See [Tests](#tests).
 
 ## NEAR and Aptos adapters (experimental)
 
@@ -197,8 +218,10 @@ Market data provided by [CoinGecko](https://www.coingecko.com/en/api).
 npx tsx core-test.ts   # every core rule on its own
 npx tsx chains-test.ts # NEAR, Starknet and Aptos adapters
 npx tsx starknet-test.ts # Starknet: transaction hash and fields, __execute__ calldata, DEX swaps, multicall attacks
-npx tsx starknet-corpus-test.ts # real Starknet mainnet transactions against their receipts, offline
-npm run test:starknet-devnet  # executes allowed Starknet transactions on a devnet forked from mainnet (Docker)
+npx tsx starknet-protocols-test.ts # Starknet: Vesu, vTokens, STRK delegation pools, JediSwap v2 paths
+npx tsx starknet-messages-test.ts # Starknet: outside executions and session keys
+npx tsx starknet-corpus-test.ts # real Starknet mainnet transactions and signed messages, offline
+npm run test:starknet-devnet  # executes allowed Starknet transactions on a devnet forked from mainnet (Docker; see starknet-devnet/origin.ts)
 npx tsx guard-test.ts  # wallet wrappers: no signature gets past the Shield
 npx tsx router-test.ts # Universal Router and Jupiter
 npx tsx simulated-test.ts # judging by simulated effects

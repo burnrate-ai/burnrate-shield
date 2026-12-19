@@ -327,7 +327,7 @@ const ekHonest = (o: { amount?: number; min?: number; to?: string } = {}) => ek(
   const so = go([approve(JEDI2), single("exact_output_single", 995000, 1000000)]);
   check("JediSwap v2: exact_output_single", so, true);
   equal("JediSwap v2: exact output spends the maximum", so.actions[1].amount, 1000000n);
-  check("JediSwap v2: exact_input with a path is refused", go([approve(JEDI2), [JEDI2, "exact_input", [2, USDC, STRK, ACC, 1, 1000000, 0, 995000, 0]]]), false, /not a swap this decoder understands/);
+  check("JediSwap v2: exact_input with a path of two felts is refused", go([approve(JEDI2), [JEDI2, "exact_input", [2, USDC, STRK, ACC, 1, 1000000, 0, 995000, 0]]]), false, /not a list of pools/);
 }
 // readRouterCall directly
 equal("readRouterCall: AVNU fields", readRouterCall("avnu", "multi_route_swap", avnu({ bps: 7n, feeTo: SHOP })[2]), { op: "swap", tokenIn: USDC, tokenOut: STRK, amountIn: 1000000n, minOut: 990000n, recipient: ACC, fee: { bps: 7n, recipient: SHOP } });

@@ -4,7 +4,8 @@
 //   Ekubo router v2/v3 swap, multihop_swap, multi_multihop_swap, clear, clear_minimum, clear_minimum_to_recipient
 //                      (the input is transferred to the router first; the output stays there until a clear sends it out)
 //   JediSwap v1        swap_exact_tokens_for_tokens, swap_tokens_for_exact_tokens (Cairo 0, Uniswap V2 style)
-//   JediSwap v2        exact_input_single, exact_output_single                    (path versions are refused)
+//   JediSwap v2        exact_input_single, exact_output_single, exact_input, exact_output (path: 3 felts per pool,
+//                      [token_in, token_out, fee]; exact_output lists the pools from the output back to the input)
 //   10KSwap            swapExactTokensForTokens, swapTokensForExactTokens, ...SupportingFeeOnTransferTokens
 // Anything else sent to one of these routers is refused: a router call nobody reads can send the proceeds anywhere.
 import { felt, StarknetRefuse } from "./starknet-hash.js";
@@ -106,6 +107,17 @@ export function readRouterCall(kind: RouterKind, entrypoint: string, calldata: u
       const recipient = r.address(); r.felt(); const a = r.u256(), b = r.u256(); r.u256();   // deadline; amounts; sqrt price limit
       const exactOut = entrypoint === "exact_output_single";                  // amount_out, amount_in_maximum
       return out({ op: "swap", tokenIn, tokenOut, amountIn: exactOut ? b : a, minOut: exactOut ? a : b, recipient });
+    }
+    case "jediswap_v2:exact_input": case "jediswap_v2:exact_output": {
+      // the router reads the path as pools of [first, second, fee]; each pool must start with the token the last one ended on
+      const n = r.len(30);
+      if (n === 0 || n % 3 !== 0) throw new StarknetRefuse("JediSwap v2 path is not a list of pools");
+      const path: bigint[] = [];
+      for (let k = 0; k < n; k++) path.push(r.felt());
+      for (let k = 3; k < n; k += 3) if (path[k] !== path[k - 2]) throw new StarknetRefuse("JediSwap v2 path: a pool does not start with the token the previous one ends on");
+      const recipient = r.address(); r.felt(); const a = r.u256(), b = r.u256();   // deadline; amount, limit
+      const first = hexOf(path[0]), last = hexOf(path[n - 2]), exactOut = entrypoint === "exact_output";
+      return out({ op: "swap", tokenIn: exactOut ? last : first, tokenOut: exactOut ? first : last, amountIn: exactOut ? b : a, minOut: exactOut ? a : b, recipient });
     }
   }
   throw new StarknetRefuse(`router call ${entrypoint} is not a swap this decoder understands`);

@@ -155,5 +155,11 @@
     "op": "< to <=",
     "code": "if (c.at < swap.at)",
     "why": "A call is either a swap or a clear, so a clear and the swap that produces its token never have the same index."
+  },
+  {
+    "file": "starknet-snip12.ts",
+    "op": "< to <=",
+    "code": "next.push(a < b ? poseidonHash(a, b) : poseidonHash(b, a));",
+    "why": "When the two leaves are equal both branches hash the same pair."
   }
 ]

@@ -3,6 +3,7 @@
 //   npx tsx starknet-corpus-fetch.ts sample <firstBlock> <blocks>              every successful INVOKE of those blocks
 //   npx tsx starknet-corpus-fetch.ts targeted <fromBlock> <toBlock> <per kind>  transactions that emitted the events below
 //   npx tsx starknet-corpus-fetch.ts v1 <firstBlock> <blocks>                  INVOKE v1 (Pedersen hash) from before Starknet 0.14
+//   npx tsx starknet-corpus-fetch.ts wide <first:count,first:count,...>         every successful INVOKE of several block ranges
 // Each record keeps the transaction as the sender signed it (without the signature), the Cairo version of the sender's
 // account class, and the Transfer / Approval events of its receipt: what the chain says happened.
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -59,7 +60,11 @@ async function blocks(first: number, count: number, keep: (r: StarknetRecord) =>
 
 const [mode, a, b, c] = process.argv.slice(2);
 if (mode === "sample") save("starknet-sample", { selection: `every successful INVOKE of blocks ${a}..${+a + +b - 1}` }, await blocks(+a, +b));
-else if (mode === "v1") save("starknet-v1", { selection: `every successful INVOKE v1 of blocks ${a}..${+a + +b - 1}` }, await blocks(+a, +b, r => r.tx.version === "0x1"));
+else if (mode === "wide") {
+  const ranges = a.split(",").map(x => x.split(":").map(Number)), out: StarknetRecord[] = [];
+  for (const [first, count] of ranges) out.push(...await blocks(first, count));
+  save("starknet-wide", { selection: `every successful INVOKE of blocks ${ranges.map(([f, c]) => `${f}..${f + c - 1}`).join(", ")}` }, out);
+} else if (mode === "v1") save("starknet-v1", { selection: `every successful INVOKE v1 of blocks ${a}..${+a + +b - 1}` }, await blocks(+a, +b, r => r.tx.version === "0x1"));
 else if (mode === "targeted") {
   // Transactions that emitted these events, newest first; at most `per` of each kind
   // [label, contract that emits the event (none = any), event keys, the transaction must call one of these (none = anything)]

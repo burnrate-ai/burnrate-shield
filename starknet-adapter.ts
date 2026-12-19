@@ -11,9 +11,13 @@
 import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 import { chainIdOf, felt, hex, invokeHash, maxFeeOf, selector, StarknetRefuse, txVersion, type Num, type StarknetInvoke } from "./starknet-hash.js";
 import { readRouterCall, STARKNET_ROUTERS, type EkuboClear, type RouterKind } from "./starknet-swaps.js";
+import { LENDING_FNS, readLendingCall, type LendingKind } from "./starknet-lending.js";
+import { ANY_CALLER, argentSessionHash, braavosLimitHash, braavosSessionHash, braavosSessionHashOf, outsideExecutionHash, type ArgentSession, type BraavosSession, type OutsideCall, type OutsideExecution } from "./starknet-snip12.js";
+import { poseidonHashMany } from "@scure/starknet";
 
 export { CHAIN_IDS, invokeHash, maxFeeOf, selector, type StarknetInvoke } from "./starknet-hash.js";
 export { STARKNET_ROUTERS, type RouterKind } from "./starknet-swaps.js";
+export { ANY_CALLER, argentSessionHash, braavosSessionHash, decodeOutsideExecution, outsideExecutionHash, type ArgentSession, type BraavosSession, type OutsideExecution } from "./starknet-snip12.js";
 
 export interface StarknetCall {
   contractAddress: string;   // token / target contract
@@ -36,6 +40,13 @@ export interface StarknetContext {
   routers?: string[];                   // 0.4.0: DEX routers the owner uses (addresses from STARKNET_ROUTERS); their swaps are judged
   swapTokens?: string[];                // tokens the owner agrees to receive from a swap; any other output is refused
   quoteOut?: (tokenIn: string, tokenOut: string, amountIn: bigint) => bigint | undefined;   // trusted market quote
+  // 0.4.1: lending and staking contracts the owner uses (see starknet-lending.ts). A deposit into the wallet's own position
+  // is read as a swap into it with no loss (so maxSwapFractionBps and limitSwaps apply); paying into someone else's position
+  // or withdrawing to anyone but the wallet is a payment; letting someone else withdraw from the position is a handover.
+  vesuPools?: string[];                 // Vesu V2 pool contracts
+  vTokens?: Record<string, string>;     // Vesu vToken -> the asset it holds
+  stakingPools?: Record<string, string>;// STRK staking delegation pool -> the token it stakes
+  allowBorrow?: boolean;                // Vesu borrowing (to the wallet). Off by default: a loan can get the collateral liquidated
 }
 // The transaction form also needs the chain and, optionally, limits on the fee.
 export interface StarknetTxContext extends StarknetContext {
@@ -87,8 +98,8 @@ const ARITY: Record<string, number> = {
 const ROUTER_FNS = ["expires", "multi_route_swap", "swap_exact_token_to", "swap", "multihop_swap", "multi_multihop_swap", "clear", "clear_minimum",
   "clear_minimum_to_recipient", "swap_exact_tokens_for_tokens", "swap_tokens_for_exact_tokens", "swapExactTokensForTokens", "swapTokensForExactTokens",
   "swapExactTokensForTokensSupportingFeeOnTransferTokens", "exact_input_single", "exact_output_single", "exact_input", "exact_output"];
-const NAMES = new Map([...Object.keys(ARITY), ...BRIDGE_ENTRYPOINTS, ...ADMIN_HANDOVER, ...SELF_READONLY, ...ROUTER_FNS, "upgrade", "replace_class",
-  "set_approval_for_all", "setApprovalForAll", "execute_from_outside", "execute_from_outside_v2"].map(n => [selector(n), n]));
+const NAMES = new Map([...Object.keys(ARITY), ...BRIDGE_ENTRYPOINTS, ...ADMIN_HANDOVER, ...SELF_READONLY, ...ROUTER_FNS, ...LENDING_FNS, "upgrade", "replace_class",
+  "set_approval_for_all", "setApprovalForAll", "execute_from_outside", "execute_from_outside_v2", "session_execute", "session_execute_v2"].map(n => [selector(n), n]));
 export function entrypointName(ep: string): string {
   const s = String(ep ?? "").trim();
   if (/^(0x[0-9a-fA-F]+|\d+)$/.test(s)) { const x = "0x" + BigInt(s).toString(16); return NAMES.get(x) ?? x; }
@@ -110,6 +121,13 @@ export function decodeStarknet(calls: StarknetCall[], r: StarknetContext): { act
   const routers = new Map<string, RouterKind>();
   for (const x of r.routers ?? []) { const k = STARKNET_ROUTERS[lc(x)]; if (!k) throw new StarknetRefuse(`router ${x} is not one this adapter reads`); routers.set(lc(x), k); }
   const swapTokens = new Set((r.swapTokens ?? []).map(lc));
+  const lending = new Map<string, { kind: LendingKind; asset?: string }>();
+  for (const x of r.vesuPools ?? []) lending.set(lc(x), { kind: "vesu_pool" });
+  for (const [x, a] of Object.entries(r.vTokens ?? {})) lending.set(lc(x), { kind: "vtoken", asset: lc(a) });
+  for (const [x, a] of Object.entries(r.stakingPools ?? {})) lending.set(lc(x), { kind: "staking_pool", asset: lc(a) });
+  const stakingPools = new Set(Object.keys(r.stakingPools ?? {}).map(lc));
+  // contracts that spend an allowance only in calls of the wallet this adapter reads
+  const spendsOnlyForWallet = (a: string) => routers.has(a) || lending.has(a);
   const balances = new Map(Object.entries(r.balances ?? {}).map(([k, v]) => [lc(k), BigInt(v)]));
   const symbols = new Map(Object.entries(r.tokenSymbols ?? {}).map(([k, v]) => [lc(k), v]));
   const provenance = r.provenance ?? UNLABELLED;
@@ -168,6 +186,18 @@ export function decodeStarknet(calls: StarknetCall[], r: StarknetContext): { act
       else book(target).clears.push({ ...op, at });
       return;
     }
+    const site = lending.get(target);
+    if (site && (site.kind !== "vtoken" || ["deposit", "withdraw", "redeem", "mint"].includes(ep))) {
+      for (const op of readLendingCall({ ...site, contract: target, account: acct, allowBorrow: r.allowBorrow === true, stakingPools }, ep, c.calldata)) {
+        if (op.op === "deposit") {
+          if (!balances.has(lc(op.asset))) throw new StarknetRefuse(`balance of token ${op.asset} is unknown`);
+          out.push({ kind: "swap", to: target, amount: op.amount, slippageBps: 0, ...tok(lc(op.asset)) });
+        } else if (op.op === "pay") out.push({ kind: "erc20_transfer", to: lc(op.to), amount: op.amount, ...tok(lc(op.asset)) });
+        else if (op.op === "delegate") out.push({ kind: "set_authority", to: lc(op.to), asset: "lending-position", amount: 0n, balance: 0n, provenance });
+        else if (op.op === "payee") out.push({ kind: "contract_call", to: lc(op.to), amount: 0n, ...base });
+      }
+      return;
+    }
     if (ARITY[ep] != null && c.calldata.length !== ARITY[ep]) throw new StarknetRefuse(`${ep} takes ${ARITY[ep]} felts, the call has ${c.calldata.length}`);
 
     if (ep === "transfer" || ep === "transfer_from" || ep === "transferFrom") {
@@ -188,7 +218,7 @@ export function decodeStarknet(calls: StarknetCall[], r: StarknetContext): { act
       // does not tell the two apart, so the integrator has to name the ERC-20s
       const revoke = ep === "approve" && amount === 0n && erc20s.has(target);
       // an allowance for a router the owner chose is spent only by swaps this adapter reads (see ProposedTx.router)
-      out.push({ kind: "approve", to: spender, amount, unlimited, revoke, ...(routers.has(spender) && { router: true }), ...base });
+      out.push({ kind: "approve", to: spender, amount, unlimited, revoke, ...(spendsOnlyForWallet(spender) && { router: true }), ...base });
       return;
     }
     if ((ep === "decrease_allowance" || ep === "decreaseAllowance") && erc20s.has(target)) {
@@ -322,4 +352,221 @@ export function inspectStarknetInvoke(raw: StarknetInvoke, ctx: StarknetTxContex
     return { chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: checked!.maxFee, balance, budget: ctx.maxSessionFee };
   });
   return d.allow && checked ? { ...d, hash: checked.hash, request: checked.tx, calls: checked.calls } : d;
+}
+
+// ---------- messages that hand the account's power to someone else (SNIP-9 outside executions, session keys) ----------
+
+const secs = (v: unknown, what: string): bigint => { const x = felt(v as Num, what); if (x >= 1n << 64n) throw new StarknetRefuse(`${what} is not a u64`); return x; };
+const outsideNonces = new WeakMap<ShieldState, Set<string>>();
+
+export interface StarknetOutsideContext extends StarknetContext {
+  chainId: "SN_MAIN" | "SN_SEPOLIA" | Num;
+  now: number | bigint;                 // the integrator's clock, unix seconds (not the agent's)
+  callers: string[];                    // who may submit the execution (relayers, paymasters). "ANY_CALLER" lets anyone holding
+                                        //   the signature submit it; it is accepted only if listed here
+  version?: 1 | 2;                      // SNIP-9 version the account checks. Default 2 (execute_from_outside_v2)
+  maxWindow?: number;                   // the execution may run until at most now + maxWindow seconds. Default 3600
+  nonceUnused?: (nonce: string) => boolean;   // if given, a nonce it reports used is refused
+}
+export interface StarknetOutsideRequest { caller: Num; nonce: Num; execute_after: Num; execute_before: Num; calls: StarknetCall[] }
+
+// a function name or its selector, as the selector the chain calls
+const selectorOf = (ep: unknown): string => { const s = String(ep ?? "").trim(); return /^(0x[0-9a-fA-F]+|\d+)$/.test(s) ? hex(felt(s, "selector")) : selector(s); };
+const toOutsideCall = (c: StarknetCall): OutsideCall => {
+  if (c == null || !Array.isArray(c.calldata)) throw new StarknetRefuse("a call has no calldata array");
+  return { to: hex(felt(c.contractAddress, "contractAddress")), selector: selectorOf(c.entrypoint), calldata: c.calldata.map((x, i) => hex(felt(x, `calldata[${i}]`))) };
+};
+// Copies the request, checks caller, window and nonce, and returns the SNIP-12 hash the account will check.
+export function checkOutsideExecution(raw: StarknetOutsideRequest, ctx: StarknetOutsideContext): { execution: OutsideExecution; hash: string; calls: StarknetCall[] } {
+  if (raw == null || typeof raw !== "object" || !Array.isArray(raw.calls)) throw new StarknetRefuse("no outside execution");
+  const version = ctx.version ?? 2;                     // outsideExecutionHash refuses anything but 1 and 2
+  const execution: OutsideExecution = { caller: hex(felt(raw.caller, "caller")), nonce: hex(felt(raw.nonce, "nonce")), execute_after: secs(raw.execute_after, "execute_after"),
+    execute_before: secs(raw.execute_before, "execute_before"), calls: raw.calls.map(toOutsideCall) };
+  const callers = new Set((ctx.callers ?? []).map(c => c === "ANY_CALLER" ? ANY_CALLER : lc(c)));
+  if (!callers.has(execution.caller)) throw new StarknetRefuse(execution.caller === ANY_CALLER ? "the execution lets ANY_CALLER submit it, which `callers` does not allow" : `caller ${execution.caller} is not one of \`callers\``);
+  const now = BigInt(ctx.now), window = BigInt(ctx.maxWindow ?? 3600);
+  if (execution.execute_after >= execution.execute_before) throw new StarknetRefuse("the execution window is empty");
+  if (execution.execute_before <= now) throw new StarknetRefuse("the execution window has already closed");
+  if (execution.execute_before > now + window) throw new StarknetRefuse(`the execution stays valid until ${execution.execute_before}, more than ${window} s from now`);
+  if (BigInt(execution.nonce) === 0n) throw new StarknetRefuse("outside execution nonce 0");
+  if (ctx.nonceUnused && !ctx.nonceUnused(execution.nonce)) throw new StarknetRefuse(`outside execution nonce ${execution.nonce} is already used`);
+  const hash = hex(outsideExecutionHash(execution, ctx.account, chainIdOf(ctx.chainId), version));
+  return { execution: Object.freeze(execution), hash, calls: execution.calls.map(c => ({ contractAddress: c.to, entrypoint: entrypointName(c.selector), calldata: c.calldata })) };
+}
+
+// Judges an outside execution (SNIP-9) before the account signs it. Its calls run as the account, with the same rules as a
+// transaction; the relayer pays the fee, so a fee the calls pay it is a payment to it. Sign exactly `hash`.
+export function inspectStarknetOutsideExecution(raw: StarknetOutsideRequest, ctx: StarknetOutsideContext, cfg: ShieldConfig, state?: ShieldState):
+  Decision & { actions: ProposedTx[]; hash?: string; request?: OutsideExecution } {
+  let checked: ReturnType<typeof checkOutsideExecution> | undefined;
+  const d = inspectAll(() => {
+    checked = checkOutsideExecution(raw, ctx);
+    if (state && outsideNonces.get(state)?.has(checked.execution.nonce)) throw new StarknetRefuse(`outside execution nonce ${checked.execution.nonce} was already signed in this session`);
+    return starknetToProposedTxs(checked.calls, ctx);
+  }, ctx.provenance, cfg, state);
+  if (!d.allow || !checked) return d;
+  if (state) { let s = outsideNonces.get(state); if (!s) outsideNonces.set(state, s = new Set()); s.add(checked.execution.nonce); }
+  return { ...d, hash: checked.hash, request: checked.execution };
+}
+
+// ---- session keys
+export interface StarknetSessionContext extends StarknetContext {
+  chainId: "SN_MAIN" | "SN_SEPOLIA" | Num;
+  now: number | bigint;                 // the integrator's clock, unix seconds
+  maxSessionSeconds?: number;           // a session may last at most this long from now. Default 86400 (one day)
+  maxSessionGas?: bigint;               // Braavos: cap on the session's STRK gas limit. Default 20 STRK
+}
+const TOKEN_SPEND = new Set(["transfer", "approve", "increase_allowance", "increaseAllowance"]);
+// What a session grant allows, as actions the core judges. A session key may call an allowed method with ANY arguments, as
+// often as it likes until the session ends, so a method is allowed only where every call of it would be:
+//   - a token transfer / approve / increase_allowance whose recipient the session pins (a Braavos v2 calldata validation at
+//     offset 0) and whose token has an on-chain spending limit: a payment or allowance of that limit to that address;
+//   - a method of a contract in `contracts` that this adapter does not read: an undecoded call to it (allowlist required).
+// Anything else (the account itself, tokens without a pinned recipient and a limit, routers, bridges, lending and staking
+// contracts, any function this adapter reads) is refused.
+function grantActions(methods: { contract: string; selector: string; validations?: { offset: number; value: Num }[] }[], limits: Map<string, bigint> | null, ctx: StarknetContext): ProposedTx[] {
+  if (!Array.isArray(methods) || !methods.length) throw new StarknetRefuse("a session without allowed methods");
+  const acct = lc(ctx.account), provenance = ctx.provenance ?? UNLABELLED;
+  const known = new Set([...Object.keys(ctx.balances ?? {}), ...(ctx.erc20s ?? []), ...(ctx.routers ?? []), ...(ctx.bridgeContracts ?? []), ...(ctx.vesuPools ?? []),
+    ...Object.keys(ctx.vTokens ?? {}), ...Object.keys(ctx.stakingPools ?? {})].map(lc));
+  const contracts = new Set((ctx.contracts ?? []).map(lc)), balances = new Map(Object.entries(ctx.balances ?? {}).map(([k, v]) => [lc(k), BigInt(v)]));
+  const symbols = new Map(Object.entries(ctx.tokenSymbols ?? {}).map(([k, v]) => [lc(k), v]));
+  const out: ProposedTx[] = [];
+  for (const m of methods) {
+    const target = lc(m.contract), sel = selectorOf(m.selector), name = entrypointName(sel);
+    if (target === acct) throw new StarknetRefuse(`the session may call ${name} on the account itself`);
+    const pin = (m.validations ?? []).find(v => Number(v.offset) === 0);
+    if (TOKEN_SPEND.has(name) && limits?.has(target) && pin) {
+      const to = lc(pin.value), amount = limits.get(target)!, balance = balances.get(target) ?? 0n, asset = symbols.get(target) ?? target;
+      out.push(name === "transfer" ? { kind: "erc20_transfer", to, amount, asset, balance, provenance }
+        : { kind: "approve", to, amount, unlimited: amount > balance, asset, balance, provenance });
+      continue;
+    }
+    if (known.has(target) || NAMES.has(sel))
+      throw new StarknetRefuse(`the session lets its key call ${name} on ${target} with any arguments`);
+    out.push({ kind: "contract_call", to: contracts.has(target) ? target : "undecoded-call:" + target, amount: 0n, asset: target, balance: 0n, provenance });
+  }
+  return out;
+}
+function checkWindow(after: bigint, before: bigint, ctx: StarknetSessionContext): void {
+  const now = BigInt(ctx.now), max = BigInt(ctx.maxSessionSeconds ?? 86400);
+  if (after >= before) throw new StarknetRefuse("the session window is empty");
+  if (before <= now) throw new StarknetRefuse("the session has already expired");
+  if (before > now + max) throw new StarknetRefuse(`the session lasts until ${before}, more than ${max} s from now`);
+}
+
+// Argent (account 0.5): the owner and a guardian sign the session; afterwards the session key and the guardian sign each
+// transaction. The account checks only contract + selector, so a session is judged by the worst call it allows. The token
+// limits and max fee in `metadata` are enforced by Argent's guardian off chain, not by the account; the Shield ignores them.
+export function inspectStarknetArgentSession(session: ArgentSession, ctx: StarknetSessionContext, cfg: ShieldConfig, state?: ShieldState):
+  Decision & { actions: ProposedTx[]; hash?: string } {
+  let hash: string | undefined;
+  const d = inspectAll(() => {
+    if (session == null || !Array.isArray(session.allowedMethods)) throw new StarknetRefuse("no session");
+    checkWindow(0n, secs(session.expiresAt, "expiresAt"), ctx);
+    const actions = grantActions(session.allowedMethods, null, ctx);
+    hash = hex(argentSessionHash(session, ctx.account, chainIdOf(ctx.chainId)));
+    return actions;
+  }, ctx.provenance, cfg, state);
+  return d.allow && hash ? { ...d, hash } : d;
+}
+// A transaction sent under an Argent session: every call must be a method the session allows, the session must still be
+// valid and within the owner's rules, and the calls are judged like any transaction. The session key signs `hash`
+// (poseidon(transaction hash, session hash, cacheOwnerGuid)); `transactionHash` is the transaction's own hash.
+export function inspectStarknetArgentSessionInvoke(raw: StarknetInvoke, session: ArgentSession, ctx: StarknetTxContext & StarknetSessionContext & { cacheOwnerGuid?: Num },
+  cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; hash?: string; transactionHash?: string; request?: StarknetInvoke } {
+  let checked: ReturnType<typeof checkInvoke> | undefined, sessionHash = 0n;
+  const d = inspectAll(() => {
+    if (session == null || !Array.isArray(session.allowedMethods)) throw new StarknetRefuse("no session");
+    checkWindow(0n, secs(session.expiresAt, "expiresAt"), ctx);
+    sessionHash = argentSessionHash(session, ctx.account, chainIdOf(ctx.chainId));
+    grantActions(session.allowedMethods, null, ctx);
+    checked = checkInvoke(raw, ctx);
+    const allowed = new Set(session.allowedMethods.map(m => `${lc(m.contract)}|${selectorOf(m.selector)}`));
+    for (const c of checked.calls) if (!allowed.has(`${lc(c.contractAddress)}|${selectorOf(c.entrypoint)}`))
+      throw new StarknetRefuse(`call ${c.entrypoint} on ${c.contractAddress} is not a method the session allows`);
+    return starknetToProposedTxs(checked.calls, ctx);
+  }, ctx.provenance, cfg, state, () => ({ chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: checked!.maxFee, balance: feeBalanceOf(ctx, checked!.tx), budget: ctx.maxSessionFee }));
+  if (!d.allow || !checked) return d;
+  const hash = hex(poseidonHashMany([BigInt(checked.hash), sessionHash, felt(ctx.cacheOwnerGuid ?? 0, "cacheOwnerGuid")]));
+  return { ...d, hash, transactionHash: checked.hash, request: checked.tx };
+}
+const feeBalanceOf = (ctx: StarknetTxContext, tx: StarknetInvoke) => {
+  const feeToken = txVersion(tx) === 3 ? STRK : ETH;
+  return ctx.feeBalance ?? BigInt(Object.entries(ctx.balances ?? {}).find(([k]) => lc(k) === feeToken)?.[1] ?? "0");
+};
+
+// Braavos: the owner signs the session (`hash`); the account then caps transfer / approve / increase_allowance of each token
+// in `spendingLimits` and the session's fees by `gasLimit`, and checks each call against the allowed methods by hash.
+export function inspectStarknetBraavosSession(session: BraavosSession, ctx: StarknetSessionContext, cfg: ShieldConfig, state?: ShieldState):
+  Decision & { actions: ProposedTx[]; hash?: string } {
+  let hash: string | undefined;
+  const d = inspectAll(() => { const a = judgeBraavos(session, ctx); hash = hex(braavosSessionHash(session, ctx.account, chainIdOf(ctx.chainId))); return a; },
+    ctx.provenance, cfg, state, () => ({ chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: BigInt(session.gasLimit), balance: feeBalanceOf(ctx as StarknetTxContext, { version: 3 } as StarknetInvoke), budget: (ctx as StarknetTxContext).maxSessionFee }));
+  return d.allow && hash ? { ...d, hash } : d;
+}
+function judgeBraavos(session: BraavosSession, ctx: StarknetSessionContext): ProposedTx[] {
+  if (session == null || !Array.isArray(session.allowedMethods) || !Array.isArray(session.spendingLimits)) throw new StarknetRefuse("no session");
+  if (session.version !== 1 && session.version !== 2) throw new StarknetRefuse("Braavos session version must be 1 or 2");
+  checkWindow(secs(session.executeAfter, "executeAfter"), secs(session.executeBefore, "executeBefore"), ctx);
+  const gas = felt(session.gasLimit, "gasLimit"), cap = ctx.maxSessionGas ?? 20n * 10n ** 18n;
+  if (gas > cap) throw new StarknetRefuse(`the session may spend ${gas} on gas, above the cap of ${cap}`);
+  const limits = new Map<string, bigint>();
+  for (const l of session.spendingLimits) { const t = lc(l.token); if (limits.has(t)) throw new StarknetRefuse("two spending limits for one token"); limits.set(t, BigInt(l.amount)); }
+  return grantActions(session.version === 1 ? session.allowedMethods.map(m => ({ ...m, validations: [] })) : session.allowedMethods, limits, ctx);
+}
+
+// A transaction sent under a Braavos session: its first call is the account's session_execute (v1) or session_execute_v2,
+// carrying the session the owner signed; the rest are the calls, each matched by its hint to an allowed method. The session
+// must be the one given (same hash) and still within the owner's rules, and the calls are judged like any transaction. The
+// session key signs the transaction hash, `hash`.
+export function inspectStarknetBraavosSessionInvoke(raw: StarknetInvoke, session: BraavosSession, ctx: StarknetTxContext & StarknetSessionContext, cfg: ShieldConfig, state?: ShieldState):
+  Decision & { actions: ProposedTx[]; hash?: string; request?: StarknetInvoke } {
+  let checked: ReturnType<typeof checkInvoke> | undefined;
+  const d = inspectAll(() => {
+    judgeBraavos(session, ctx);
+    checked = checkInvoke(raw, ctx);
+    if (txVersion(checked.tx) !== 3) throw new StarknetRefuse("a Braavos session transaction must be v3");
+    const [head, ...calls] = checked.calls;
+    const want = session.version === 1 ? "session_execute" : "session_execute_v2";
+    if (!head || lc(head.contractAddress) !== lc(ctx.account) || head.entrypoint !== want || !calls.length) throw new StarknetRefuse(`the first call is not the account's ${want}`);
+    const req = readBraavosRequest(head.calldata, session.version);
+    // the session in the call must be the one given: same hash (method hashes include their calldata validations; the account
+    // checks each call's validations against its method hash)
+    const given = braavosSessionHash(session, ctx.account, chainIdOf(ctx.chainId));
+    if (braavosSessionHashOf(session.version, req.owner, req.after, req.before, req.gas, req.guids, req.limits.map(([t, a]) => braavosLimitHash(t, a)), ctx.account, chainIdOf(ctx.chainId)) !== given)
+      throw new StarknetRefuse("the session in the transaction is not the session given");
+    if (req.hints.length !== calls.length) throw new StarknetRefuse("one call hint per call is required");
+    calls.forEach((c, k) => {
+      const m = session.allowedMethods[req.hints[k]];
+      if (!m || lc(m.contract) !== lc(c.contractAddress) || selectorOf(m.selector) !== selectorOf(c.entrypoint)) throw new StarknetRefuse(`call ${c.entrypoint} on ${c.contractAddress} is not the allowed method its hint names`);
+      for (const v of session.version === 2 ? m.validations ?? [] : []) if (c.calldata[v.offset] == null || felt(c.calldata[v.offset]) !== felt(v.value, "value")) throw new StarknetRefuse("a call breaks a calldata validation of its method");
+    });
+    if (checked.maxFee > felt(session.gasLimit, "gasLimit")) throw new StarknetRefuse("the transaction may pay more in fees than the session's gas limit");
+    return starknetToProposedTxs(calls, ctx);
+  }, ctx.provenance, cfg, state, () => ({ chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: checked!.maxFee, balance: feeBalanceOf(ctx, checked!.tx), budget: ctx.maxSessionFee }));
+  return d.allow && checked ? { ...d, hash: checked.hash, request: checked.tx } : d;
+}
+// SessionExecuteRequest(V2) as Serde writes it: session_request, call_hints: Span<u32>, session_request_signature: Span<felt252>
+export function readBraavosRequest(calldata: Num[], version: 1 | 2) {
+  const d = calldata.map((x, i) => felt(x, `session_execute calldata[${i}]`));
+  let i = 0;
+  const take = () => { if (i >= d.length) throw new StarknetRefuse("session_execute calldata is shorter than its fields"); return d[i++]; };
+  const len = (max = 64) => { const n = take(); if (n > BigInt(max)) throw new StarknetRefuse("a session_execute array is longer than this decoder reads"); return Number(n); };
+  const u128 = () => { const x = take(); if (x >= 1n << 128n) throw new StarknetRefuse("a u128 field is out of range"); return x; };
+  const owner = take(), after = take(), before = take(), guids: bigint[] = [];
+  for (let n = len(); n > 0; n--) guids.push(take());
+  const gas = u128(), limits: [bigint, bigint][] = [];
+  for (let n = len(); n > 0; n--) { const t = take(), lo = u128(); limits.push([t, lo + (u128() << 128n)]); }
+  const validations: string[][][] = [];
+  if (version === 2) for (let n = len(); n > 0; n--) {
+    const v: string[][] = [];
+    for (let m = len(); m > 0; m--) { const off = take(), value = take(); if (take() !== 0n) throw new StarknetRefuse("a calldata validation that is not Eq"); v.push([off.toString(), value.toString()]); }
+    validations.push(v);
+  }
+  const hints: number[] = [];
+  for (let n = len(256); n > 0; n--) { const h = take(); if (h >= 1n << 32n) throw new StarknetRefuse("a call hint is not a u32"); hints.push(Number(h)); }
+  for (let n = len(); n > 0; n--) take();
+  if (i !== d.length) throw new StarknetRefuse("session_execute calldata is longer than its fields");
+  return { owner, after, before, guids, gas, limits, validations, hints };
 }

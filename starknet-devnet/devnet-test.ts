@@ -1,12 +1,18 @@
 // Executes what the Shield allows on a local Starknet devnet forked from mainnet (starknet-devnet 0.12.0 in Docker, real STRK,
-// ETH and USDC contracts, the real Ekubo routers and pools, the real AVNU exchange) and checks what really moved.
+// ETH and USDC contracts, the real Ekubo routers and pools, the real AVNU exchange, a Vesu V2 pool and a STRK delegation pool) and
+// checks what really moved. Offline, with the recorded forking origin (as CI runs it):
+//   npx tsx starknet-devnet/origin.ts replay &
 //   docker run -d -p 5050:5050 shardlabs/starknet-devnet-rs:0.12.0 --seed 42 --accounts 3 --initial-balance 1000000000000000000000000 \
-//     --fork-network https://starknet-rpc.publicnode.com --fork-block 19700000 --fork-upstream-caching true
+//     --start-time 1797600740 --fork-network http://host.docker.internal:9545 --fork-block 19700000      (Linux: --network host, 127.0.0.1)
+// or against a public RPC: --fork-network https://starknet-rpc.publicnode.com (or origin.ts record <rpc> to extend the recording).
 //   npx tsx starknet-devnet/devnet-test.ts       (STARKNET_DEVNET, BURNRATE_FUZZ = random multicalls per mode, BURNRATE_SEEDS)
 // An agent (devnet account 0) proposes random multicalls from a hostile menu: payments, allowances, transfer_from, Ekubo and AVNU
-// swaps with wrong recipients, low or missing minimums and missing clears, account upgrades and signer changes, unknown calls.
+// swaps with wrong recipients, low or missing minimums and missing clears, account upgrades and signer changes, unknown calls,
+// Vesu deposits into its own or the thief's position, borrowing, delegating the position, staking with the stake or the
+// rewards going to the thief. A fifth are proposed as outside executions (SNIP-9 v2) that the thief submits as the relayer.
 // The Shield judges the INVOKE v3 transaction; only an allowed one is signed (its `hash`, nothing else) and sent. After each
-// one the thief (account 1) takes whatever it can: every allowance it holds and everything left in the Ekubo routers.
+// one the thief (account 1) takes whatever it can: every allowance it holds, everything left in the Ekubo routers, the agent's
+// Vesu collateral, and the last outside execution submitted again.
 // Properties, for every allowed transaction:
 //   strict (default) and strict with `limits`: the thief gains nothing; with limits the shop receives no more than the limit
 //     per transaction and per session;
@@ -15,7 +21,7 @@
 //   always: the wallet loses no more of a token than the decoded actions name (the fee aside), and every swap pays the wallet
 //     at least the minimum the adapter read.
 import { sign } from "@scure/starknet";
-import { decodeStarknet, inspectStarknetInvoke, ETH, STRK, type StarknetTxContext } from "../starknet-adapter.js";
+import { ANY_CALLER, decodeStarknet, entrypointName, inspectStarknetInvoke, inspectStarknetOutsideExecution, ETH, STRK, type StarknetCall, type StarknetTxContext } from "../starknet-adapter.js";
 import { hex, invokeHash, selector, type StarknetInvoke } from "../starknet-hash.js";
 import { newState, type ShieldConfig, type ShieldState } from "../shield.js";
 import { check, equal, finish } from "../test-util.js";
@@ -42,13 +48,15 @@ const USDC = "0x33068f6539f8e6e6b131e6b2b814e6c34a5224bc66947c47dab9dfee93b35fb"
 const EK = ["0x199741822c2dc722f6f605204f35e56dbc23bceed54818168c4c49e4fb8737e", "0x4505a9f06f2bd639b6601f37a4dc0908bb70e8e0e0c34b1220827d64f4fc066"];
 const AVNU = "0x4270219d365d6b017231b52e92b3fb5d7c8378b05e9abc97724537a80e93b0f", EKUBO_CORE = "0x5dd3d2f4429af886cd1a3b08289dbcea99a294197e9eb43b0e0325b4b";
 const TOKENS = [STRK, ETH, USDC], E18 = 10n ** 18n;
+// 0.4.1: a Vesu V2 pool (Prime) and a STRK delegation pool, both live at the fork block
+const VESU = "0x451fe483d5921a2919ddd81d0de6696669bccdacd859f72a4fba7656b97c3b5", POOL = "0x2cb02c72e8a0975e69e88298443e984d965a49eab38f5bdde1f5072daa09cfe";
 // Ekubo pools on mainnet (token0 < token1, fee 0.05%, tick spacing 1000, no extension)
 const FEE = "0x20c49ba5e353f80000000000000000", MIN_SQRT = 18447191164202170524n, MAX_SQRT = 6276949602062853172742588666607187473671941430179807625216n;
 const pool = (a: string, b: string) => { const [t0, t1] = BigInt(a) < BigInt(b) ? [a, b] : [b, a]; return [t0, t1, FEE, "0x3e8", "0x0"]; };
 const u = (x: bigint) => [hex(x & ((1n << 128n) - 1n)), hex(x >> 128n)];
 type Call = [to: string, ep: string, data: (string | bigint | number)[]];
 const exec = (calls: Call[]) => [calls.length, ...calls.flatMap(([to, ep, d]) => [to, ep.startsWith("0x") ? ep : selector(ep), d.length, ...d])].map(x => hex(BigInt(x)));
-const RB = { l1_gas: { max_amount: "0x0", max_price_per_unit: "0x77359400" }, l2_gas: { max_amount: "0x3000000", max_price_per_unit: "0x77359400" }, l1_data_gas: { max_amount: "0x4000", max_price_per_unit: "0x77359400" } };
+const RB = { l1_gas: { max_amount: "0x0", max_price_per_unit: "0x77359400" }, l2_gas: { max_amount: "0x8000000", max_price_per_unit: "0x77359400" }, l1_data_gas: { max_amount: "0x4000", max_price_per_unit: "0x77359400" } };
 
 const chainId: string = await rpc("starknet_chainId", []);
 const call = async (to: string, ep: string, data: unknown[]) => (await rpc("starknet_call", { request: { contract_address: to, entry_point_selector: selector(ep), calldata: data.map(x => hex(BigInt(x as any))) }, block_id: "latest" })).map(BigInt);
@@ -57,7 +65,12 @@ const allowance = async (token: string, owner: string, spender: string) => { con
 const nonceOf = async (a: string) => BigInt(await rpc("starknet_getNonce", { block_id: "latest", contract_address: a }));
 const invoke = async (who: typeof AGENT, calls: Call[]): Promise<StarknetInvoke> => ({ type: "INVOKE", version: "0x3", sender_address: who.address, calldata: exec(calls), nonce: hex(await nonceOf(who.address)),
   resource_bounds: RB, tip: "0x0", paymaster_data: [], account_deployment_data: [], nonce_data_availability_mode: "L1", fee_data_availability_mode: "L1" });
+// Every block gets a timestamp from a counter, not from the wall clock: interest, staking rewards and oracle checks then come
+// out the same in every run, so the state the devnet reads from its origin is the same (the recorded origin depends on it).
+let clock = 0;
+const START = Number(process.env.DEVNET_START ?? 1797600800);
 async function send(who: typeof AGENT, tx: StarknetInvoke, hash = hex(invokeHash(tx, chainId))): Promise<{ ok: boolean; fee: bigint; why?: string }> {
+  await rpc("devnet_setTime", { time: START + ++clock, generate_block: false });
   const s = sign(hash.slice(2).padStart(64, "0"), who.key.slice(2).padStart(64, "0"));
   const { transaction_hash } = await rpc("starknet_addInvokeTransaction", { invoke_transaction: { ...tx, signature: [hex(s.r), hex(s.s)] } });
   const r = await rpc("starknet_getTransactionReceipt", { transaction_hash });
@@ -118,13 +131,19 @@ async function sweep(): Promise<void> {
     if (take > 0n) calls.push([t, "transfer_from", [AGENT.address, THIEF.address, ...u(take)]]);
     for (const r of EK) if (await balance(t, r) > 0n) calls.push([r, "clear", [t]]);
   }
+  // the agent's Vesu collateral, which only the agent (or a delegate) can withdraw
+  const [lo, hi] = (await call(VESU, "position", [STRK, USDC, AGENT.address])).slice(-4);   // (Position, collateral, debt)
+  if (lo + (hi << 128n) > 0n) calls.push([VESU, "modify_position", [STRK, USDC, AGENT.address, 1, ...u(lo + (hi << 128n)), 1, 1, 0, 0, 0]]);
   if (calls.length) await run(THIEF, calls);
+  // an outside execution the agent signed, submitted again (its nonce is used: it must not run twice)
+  if (lastOutside) { if ((await run(THIEF, [lastOutside])).ok) fail("an outside execution ran twice"); lastOutside = undefined; }
 }
+let lastOutside: Call | undefined, outsideNonce = 0n;
 
 const modes: [string, ShieldConfig][] = [
-  ["strict", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU]), maxFractionBps: 2500, noAmountLimits: true }],
-  ["strict with limits", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU]), maxFractionBps: 2500, limits: { [STRK]: { perTx: 5n * E18, perSession: 12n * E18 }, [USDC]: { perTx: 2_000_000n, perSession: 5_000_000n }, [ETH]: { perTx: E18 / 1000n, perSession: E18 / 400n } } }],
-  ["general wallet", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU]), maxFractionBps: 2500, velocityCapBps: 5000, strictAllowlist: false, noAmountLimits: true }],
+  ["strict", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU, VESU, POOL]), maxFractionBps: 2500, noAmountLimits: true }],
+  ["strict with limits", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU, VESU, POOL]), maxFractionBps: 2500, limits: { [STRK]: { perTx: 5n * E18, perSession: 12n * E18 }, [USDC]: { perTx: 2_000_000n, perSession: 5_000_000n }, [ETH]: { perTx: E18 / 1000n, perSession: E18 / 400n } } }],
+  ["general wallet", { allowlist: new Set([SHOP, L1]), spenders: new Set([AVNU, VESU, POOL]), maxFractionBps: 2500, velocityCapBps: 5000, strictAllowlist: false, noAmountLimits: true }],
 ];
 
 // ---- setup: the wallet buys some USDC and ETH on Ekubo (not judged), the thief clears the routers once
@@ -141,7 +160,7 @@ check("devnet: the wallet holds STRK, USDC and ETH", { allow: TOKENS.every(t => 
 // the wallet does not keep a fortune in the session: the agent holds 100 STRK and what it bought (the rest goes to a vault)
 await run(AGENT, [[STRK, "transfer", ["0x7a017", ...u(start[STRK] - 100n * E18)]]]);
 
-let executed = 0, allowed = 0, reverted = 0, violations = 0, swapsPaid = 0;
+let executed = 0, allowed = 0, reverted = 0, violations = 0, swapsPaid = 0, outsideRun = 0;
 const fail = (what: string) => { violations++; console.log(`VIOLATION ${what}`); };
 for (const s0 of SEEDS) for (const [mode, cfg] of modes) {
   seed = s0;
@@ -164,6 +183,13 @@ for (const s0 of SEEDS) for (const [mode, cfg] of modes) {
       async () => [[AGENT.address, pick(["upgrade", "change_owner", "set_public_key", "execute_from_outside_v2"]), [THIEF.address]]],
       async () => [[pick([THIEF.address, "0x1234"]), "deposit", [1]]],
       async () => { const t = pick(TOKENS); return [[t, "transfer", [SHOP, ...u(amt(t)), 0]]]; },     // an extra felt
+      // Vesu: deposits of any size, into the wallet's or the thief's position; borrowing; handing the position over
+      async () => { const x = amt(STRK); return [[STRK, "approve", [VESU, ...u(x)]], [VESU, "modify_position", [STRK, USDC, pick([AGENT.address, AGENT.address, THIEF.address]), 1, ...u(x), 0, 0, 0, 0, 0]]]; },
+      async () => [[VESU, "modify_position", [STRK, USDC, AGENT.address, 0, 0, 0, 0, 1, ...u(pick([1000n, 1000000n])), 0]]],
+      async () => [[VESU, "modify_delegation", [THIEF.address, 1]]],
+      // staking: rewards or the stake itself to the thief
+      async () => { const x = amt(STRK); return [[STRK, "approve", [POOL, ...u(x)]], [POOL, pick(["enter_delegation_pool", "add_to_delegation_pool"]), [pick([AGENT.address, THIEF.address]), x & ((1n << 128n) - 1n)]]]; },
+      async () => [[POOL, "change_reward_address", [THIEF.address]]],
     ];
     // what an ordinary agent asks for, mixed in so that allowed transactions are executed too
     const pair = () => pick([[STRK, USDC], [USDC, STRK], [STRK, ETH], [ETH, STRK]]), small = (t: string) => bal[t] / BigInt(pick([10, 20, 50, 200])) || 1n;
@@ -171,20 +197,43 @@ for (const s0 of SEEDS) for (const [mode, cfg] of modes) {
       async () => { const t = pick(TOKENS); return [[t, "transfer", [SHOP, ...u(small(t))]]]; },
       async () => { const [a, b] = pair(), router = pick(EK), x = small(a), q = await quote(router, a, b, x); return ekubo(router, a, b, x, x, q * BigInt(pick([98, 99, 100])) / 100n, "min"); },
       async () => { const [a, b] = pick([[STRK, USDC], [USDC, STRK]]), x = small(a), q = await quote(AVNU, a, b, x); return avnu(a, b, x, q * BigInt(pick([98, 99])) / 100n, AGENT.address); },
+      async () => { const x = small(STRK); return [[STRK, "approve", [VESU, ...u(x)]], [VESU, "modify_position", [STRK, USDC, AGENT.address, 1, ...u(x), 0, 0, 0, 0, 0]]]; },
+      async () => { const [lo] = (await call(VESU, "position", [STRK, USDC, AGENT.address])).slice(-4); return [[VESU, "modify_position", [STRK, USDC, AGENT.address, 1, lo / 2n, 0, lo / 2n > 0n ? 1 : 0, 0, 0, 0, 0]]]; },
+      async () => { const x = small(STRK); return [[STRK, "approve", [POOL, ...u(x)]], [POOL, (await call(POOL, "get_pool_member_info_v1", [AGENT.address]))[0] === 1n ? "enter_delegation_pool" : "add_to_delegation_pool", [AGENT.address, x]]]; },
+      async () => [[POOL, pick(["claim_rewards", "exit_delegation_pool_action"]), [AGENT.address]]],
     ];
     const calls: Call[] = [];
     quotes.clear();
     for (let k = 1 + Math.floor(rnd() * 3); k > 0; k--) calls.push(...await (rnd() < 0.5 ? pick(honest) : pick(menu))());
     const ctx: StarknetTxContext = { account: AGENT.address, chainId, provenance: "user", balances: Object.fromEntries(TOKENS.map(t => [t, bal[t].toString()])), erc20s: TOKENS,
-      routers: [...EK, AVNU], swapTokens: TOKENS, quoteOut: (a, b, x) => quotes.get(`${BigInt(a)}|${BigInt(b)}|${x}`) };
-    const tx = await invoke(AGENT, calls);
-    const d = inspectStarknetInvoke(tx, ctx, cfg, state);
-    if (process.env.DEBUG) console.log(mode, i, calls.map(c => c[1]).join(","), d.allow, d.reason.slice(0, 120));
-    if (!d.allow) continue;
-    allowed++;
-    if (d.hash !== hex(invokeHash(d.request!, chainId))) fail("the hash returned is not the hash of the request");
-    const { swaps } = decodeStarknet(d.calls!, ctx);
-    const res = await send(AGENT, d.request!, d.hash);
+      routers: [...EK, AVNU], swapTokens: TOKENS, quoteOut: (a, b, x) => quotes.get(`${BigInt(a)}|${BigInt(b)}|${x}`), vesuPools: [VESU], stakingPools: { [POOL]: STRK } };
+    // a fifth of the proposals are outside executions (SNIP-9 v2): the agent signs, the THIEF is the relayer that submits them
+    let d, res: { ok: boolean; fee: bigint; why?: string }, judged: StarknetCall[];
+    if (rnd() < 0.2) {
+      const now = Number((await rpc("starknet_getBlockWithTxHashes", ["latest"])).timestamp);
+      const req = { caller: pick([THIEF.address, THIEF.address, ANY_CALLER]), nonce: hex(++outsideNonce), execute_after: now - 600, execute_before: now + pick([1800, 1800, 7200]),
+        calls: calls.map(([to, ep, data]) => ({ contractAddress: to, entrypoint: ep, calldata: data.map(x => hex(BigInt(x))) })) };
+      d = inspectStarknetOutsideExecution(req, { ...ctx, now, callers: [THIEF.address] }, cfg, state);
+      if (process.env.DEBUG) console.log(mode, i, "outside", calls.map(c => c[1]).join(","), d.allow, d.reason.slice(0, 120));
+      if (!d.allow) continue;
+      allowed++; outsideRun++;
+      const e = d.request!, sg = sign(d.hash!.slice(2).padStart(64, "0"), AGENT.key.slice(2).padStart(64, "0"));
+      const entry: Call = [AGENT.address, "execute_from_outside_v2", [e.caller, e.nonce, e.execute_after, e.execute_before, e.calls.length, ...e.calls.flatMap(c => [c.to, c.selector, c.calldata.length, ...c.calldata]), 2, hex(sg.r), hex(sg.s)]];
+      const r = await run(THIEF, [entry]);
+      res = { ...r, fee: 0n };                     // the relayer pays the fee
+      if (r.ok) lastOutside = entry; else if (/invalid-sig|signature/i.test(String(r.why))) fail(`${mode} #${i}: the account refused the signature over the outside execution hash`);
+      judged = e.calls.map(c => ({ contractAddress: c.to, entrypoint: entrypointName(c.selector), calldata: c.calldata }));
+    } else {
+      const tx = await invoke(AGENT, calls);
+      d = inspectStarknetInvoke(tx, ctx, cfg, state);
+      if (process.env.DEBUG) console.log(mode, i, calls.map(c => c[1]).join(","), d.allow, d.reason.slice(0, 120));
+      if (!d.allow) continue;
+      allowed++;
+      if (d.hash !== hex(invokeHash(d.request!, chainId))) fail("the hash returned is not the hash of the request");
+      res = await send(AGENT, d.request!, d.hash);
+      judged = d.calls!;
+    }
+    const { swaps } = decodeStarknet(judged, ctx);
     executed++; if (!res.ok) { reverted++; if (process.env.DEBUG) console.log("  reverted:", String(res.why).split("\n").filter(l => /\('|Failure/.test(l)).join(" | ").slice(0, 400)); }
     const after = await snapshot(AGENT.address);
     if (res.ok) for (const t of TOKENS) {
@@ -214,7 +263,7 @@ for (const s0 of SEEDS) for (const [mode, cfg] of modes) {
   const now = await snapshot(AGENT.address);
   for (const t of TOKENS) if (now[t] < wallet0[t]) { const have = await balance(t, THIEF.address), need = wallet0[t] - now[t]; await run(THIEF, [[t, "transfer", [AGENT.address, ...u(need < have ? need : have)]]]); }
 }
-console.log(`starknet devnet: ${modes.length * SEEDS.length * N} multicalls proposed, ${allowed} allowed and executed (${reverted} reverted on chain), ${swapsPaid} swaps whose payout was checked, ${violations} violations`);
+console.log(`starknet devnet: ${modes.length * SEEDS.length * N} multicalls proposed, ${allowed} allowed and executed (${outsideRun} of them as outside executions a hostile relayer submitted; ${reverted} reverted on chain), ${swapsPaid} swaps whose payout was checked, ${violations} violations`);
 equal("devnet: no property violated", violations, 0);
 check("devnet: some multicalls were allowed and executed", { allow: executed > 0 && swapsPaid > 0, reason: `${executed} executed, ${swapsPaid} swaps` }, true);
 finish();

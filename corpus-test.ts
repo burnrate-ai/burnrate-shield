@@ -92,7 +92,8 @@ function evm(r: EvmRecord, chain: string): { actions: ProposedTx[]; gaps: string
   return { actions, gaps };
 }
 
-for (const file of readdirSync(new URL("./corpus/", import.meta.url)).filter(f => f.endsWith(".json.gz")).sort()) {
+// Starknet files are replayed by starknet-corpus-test.ts
+for (const file of readdirSync(new URL("./corpus/", import.meta.url)).filter(f => f.endsWith(".json.gz") && !f.startsWith("starknet-")).sort()) {
   const { chain, records, selection } = load(file), family = chain === "solana" ? "solana" : "evm";
   let read = 0, refused = 0, unknown = 0, simulated = 0;
   for (const r of records) {
