@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 (2026-12-28)
+
+- New: `createSignerService` (`signer-service.ts`), the wrappers as a service the agent talks to instead of holding a key. EVM `signTransaction`, `signTypedData` and, with a relay, `sendTransaction`; Solana `signTransaction` and, with a relay, `sendTransaction`. The context comes from the owner's `context` function; anything else in the request is ignored. One request at a time. Every decision writes a receipt: a JSON line signed with Ed25519, chained to the previous one by its SHA-256, recording the request by its hash and the decision with its reason. `verifyReceipts` reports the first edited, removed or reordered line. Over HTTP: `POST /sign`, 200 when signed, 403 when refused, 400 for a body that is not JSON, 413 above `maxBody`; it listens on 127.0.0.1 by default and has no authentication of its own. Tests in `review6-test.ts`.
+
 ## 0.5.2 (2026-12-28)
 
 - New: `privateEvmSender` and `privateSolanaSender` (`private-send.ts`). They judge a transaction like the wrappers, sign it and post it to a private relay (`eth_sendRawTransaction`, or Solana `sendTransaction` in base64), returning only the hash: the caller never gets the signed bytes. On this path swaps may accept the relay's `maxSlippageBps`, because a sandwich bot does not see a transaction before it lands. Everything else is judged as before; the relay must be https; an error from the relay is an error. It addresses the ordinary trades refused for a slippage between 3% and the relay's limit (in burnrate-bench 18 of the 63 refused trades accept 3–100% less than the quote); swaps with no minimum at all (29) stay refused. Tests in `review5-test.ts` and `guard-test.ts`.
