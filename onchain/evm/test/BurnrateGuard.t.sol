@@ -11,7 +11,12 @@ interface ITransactionGuard {
 
 contract BurnrateGuardTest is Test {
     BurnrateGuard g;
-    address SAFE = address(this), OWNER = address(0xB055), SHOP = address(0x5409), EVIL = address(0xE11), TOKEN = address(0x70C3), ROUTER = address(0x7007);
+    address SAFE = address(this);
+    address OWNER = address(0xB055);
+    address SHOP = address(0x5409);
+    address EVIL = address(0xE11);
+    address TOKEN = address(0x70C3);
+    address ROUTER = address(0x7007);
 
     function setUp() public {
         g = new BurnrateGuard(SAFE, OWNER);
@@ -63,7 +68,8 @@ contract BurnrateGuardTest is Test {
     }
     function test_onlyTheOwnerChangesTheLists() public { vm.prank(EVIL); vm.expectRevert(BurnrateGuard.NotOwner.selector); g.setPayee(EVIL, true); }
     function testFuzz_neverMoreThanTheDailyLimit(uint96 a, uint96 b) public {
-        uint256 x = uint256(a) % 2 ether, y = uint256(b) % 2 ether;
+        uint256 x = uint256(a) % 2 ether;
+        uint256 y = uint256(b) % 2 ether;
         bool first = x <= 1 ether;
         if (!first) { vm.expectRevert(); check(SHOP, x, ""); return; }
         check(SHOP, x, "");
