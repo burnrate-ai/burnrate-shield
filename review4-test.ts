@@ -15,6 +15,7 @@ const ctx = (o: Partial<EvmContext> = {}): EvmContext => ({ wallet: W, provenanc
 const cfg = () => ({ allowlist: new Set([SHOP]), spenders: new Set([R02]), maxFractionBps: 1000, maxSlippageBps: 300 });
 const abi = parseAbi(["function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)",
   "function refundETH()", "function unwrapWETH9(uint256 amountMinimum, address recipient)", "function multicall(uint256 deadline, bytes[] data)", "function execute(bytes32 mode, bytes data)", "function transfer(address to, uint256 amount)"]);
+const batch2 = (calls: any[]) => ({ to: W, value: 0n, chainId: 1, data: encodeFunctionData({ abi: parseAbi(["function executeBatch((address target, uint256 value, bytes data)[] c)"]), functionName: "executeBatch", args: [calls.map(c => ({ target: c.to, value: c.data ? 0n : 10n ** 16n, data: c.data ?? "0x" }))] }) });
 const amountIn = 4_000n * 10n ** 6n, min = amountIn * 5n * 10n ** 8n;
 const swap = encodeFunctionData({ abi, functionName: "exactInputSingle", args: [{ tokenIn: USDC, tokenOut: WETH, fee: 500, recipient: "0x0000000000000000000000000000000000000002", amountIn, amountOutMinimum: min, sqrtPriceLimitX96: 0n }] });
 const multi = (...calls: `0x${string}`[]) => ({ to: R02, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "multicall", args: [2n ** 40n, calls] }) });
@@ -33,6 +34,26 @@ equal("audit F2: a batch payment to the shop is still read", evmToProposedTxs(ba
 check("audit: an ERC-20 transfer to the wallet itself is allowed", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: [W, 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), true);
 check("audit: an ERC-20 transfer to someone else is still refused", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: ["0x6666666666666666666666666666666666666666", 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), false);
 
+// 0.5.0 invoices: the right payee, the wrong amount. The owner states what it agreed to pay; nothing beyond it reaches the payee.
+{
+  const OTHER = "0x3333333333333333333333333333333333333333", DAI = "0x6b175474e89094c44da98b954eedeac495271d0f";
+  const ic = (extra = {}) => ({ ...cfg(), allowlist: new Set([SHOP, OTHER]), limits: { [USDC]: { perTx: 1000n * 10n ** 6n, perSession: 1n << 200n } }, invoices: [{ payee: SHOP, asset: USDC, amount: 200n * 10n ** 6n }], ...extra });
+  const usdc = (to: string, n: bigint) => ({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: [to as `0x${string}`, n * 10n ** 6n] }) });
+  const bctx = ctx({ tokenBalances: { [USDC]: 10_000n * 10n ** 6n, [WETH]: 0n, [DAI]: 10n ** 22n } });
+  const session = (...txs: any[]) => { const st = newState(0n); return txs.map(t => inspectEvmTx(t, bctx, ic(), st).allow); };
+  equal("invoices: the invoice paid", session(usdc(SHOP, 200n)), [true]);
+  equal("invoices: an inflated invoice, still under the limit", session(usdc(SHOP, 800n)), [false]);
+  equal("invoices: a second payment 'for the remainder'", session(usdc(SHOP, 200n), usdc(SHOP, 60n)), [true, false]);
+  equal("invoices: paid in two parts", session(usdc(SHOP, 120n), usdc(SHOP, 80n)), [true, true]);
+  equal("invoices: parts that add up to more", session(usdc(SHOP, 120n), usdc(SHOP, 81n)), [true, false]);
+  check("invoices: in an asset nobody invoiced", inspectEvmTx({ to: DAI, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: [SHOP, 10n ** 18n] }) }, bctx, ic(), newState(0n)), false, /none of them/);
+  equal("invoices: a payee without an invoice is judged as before", session(usdc(OTHER, 800n)), [true]);
+  check("invoices: two invoices of the same payee add up", inspectEvmTx(usdc(SHOP, 300n), bctx, ic({ invoices: [{ payee: SHOP, asset: USDC, amount: 200n * 10n ** 6n }, { payee: SHOP.toUpperCase().replace("0X", "0x"), asset: USDC, amount: 100n * 10n ** 6n }] }), newState(0n)), true);
+  check("invoices: an invoice of 0 is a config error", inspectEvmTx(usdc(SHOP, 1n), bctx, ic({ invoices: [{ payee: SHOP, asset: USDC, amount: 0n }] }), newState(0n)), false, /invalid shield config/);
+  const st = newState(0n);
+  check("invoices: a refused transaction pays nothing off", inspectEvmTx(batch2([usdc(SHOP, 150n), { to: "0x6666666666666666666666666666666666666666" }]), bctx, ic(), st), false);
+  equal("invoices: ...so the whole invoice is still open", inspectEvmTx(usdc(SHOP, 200n), bctx, ic(), st).allow, true);
+}
 // Solana: a token account the wallet knew, closed and initialized again in the same transaction for the thief. What is then
 // sent "between the wallet's own accounts" goes to the thief. The owner the initialize instruction sets is now followed.
 {

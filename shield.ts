@@ -91,6 +91,12 @@ export interface ShieldConfig {
                              //           Undefined = off (swaps gated by slippage only, the legacy behavior).
   maxSwapLossBps?: number;        // session budget for swap losses: the worst case each allowed swap accepts (amount x
                              //           slippage) is summed per input asset. Default 500 = 5% of its largest balance seen.
+  invoices?: { payee: string; asset: string; amount: bigint }[]; // 0.5.0 (opt-in): what the owner agreed to pay, e.g. the
+                             //           invoices or payment mandates the agent is working on. A payee with at least one invoice
+                             //           may receive, per asset, at most the sum of its invoices for that asset in the session;
+                             //           what no open invoice covers is refused (an inflated invoice, a second payment "for the
+                             //           remainder", a payment in an asset nobody invoiced). Payees without an invoice are judged
+                             //           as before. `asset` is named like a `limits` key. Payments in one transaction add up.
   trustedProvenances?: Set<string>; // R11: labels treated as owner-authored. Default {"user","owner"}. Anything
                              //           else that is EXPLICITLY set is treated as untrusted (fail-closed).
 }
@@ -107,6 +113,7 @@ export interface ShieldState {
   swapLoss?: Map<string, { peak: bigint; used: bigint }>;  // per input asset: accepted worst-case swap loss
   fees?: Map<string, { peak: bigint; used: bigint }>;      // per chain: network fees accepted by the decoders
   paid?: Map<string, { peak: bigint; used: bigint }>;      // per asset: everything sent to payees and bridges this session
+  invoiced?: Map<string, bigint>;                          // per invoiced payee and asset: what the session has paid them
 }
 
 // R13: cap the dedup window so a long session (or a flood of allowlisted distinct-amount pays, which skip the
@@ -166,6 +173,13 @@ function configError(cfg: ShieldConfig): string | null {
   for (const [k, v] of Object.entries(cfg.limits ?? {})) {
     if (typeof v?.perTx !== "bigint" || typeof v.perSession !== "bigint") return `limits.${k} needs bigint perTx and perSession`;
   }
+  if (cfg.invoices != null) {
+    if (!Array.isArray(cfg.invoices)) return "invoices must be an array";
+    for (const [i, v] of cfg.invoices.entries()) {
+      if (typeof v?.payee !== "string" || !v.payee || typeof v.asset !== "string" || !v.asset) return `invoices[${i}] needs a payee and an asset`;
+      if (typeof v.amount !== "bigint" || v.amount <= 0n) return `invoices[${i}].amount must be a bigint above 0`;
+    }
+  }
   return null;
 }
 
@@ -195,6 +209,15 @@ function overLimit(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): stri
   }
   return null;
 }
+// The invoices of this payment's payee: the total in its asset and the key its payments are counted under, or null when the
+// payee has no invoice at all (then it is judged as before).
+function invoiceKey(tx: ProposedTx, cfg: ShieldConfig): { key: string; total: bigint } | null {
+  if (!cfg.invoices?.length) return null;
+  const payee = addressKey(tx.to), mine = cfg.invoices.filter(v => addressKey(v.payee) === payee);
+  if (!mine.length) return null;
+  const asset = canonAsset(limitAsset(cfg, tx.asset));
+  return { key: `${payee}|${asset}`, total: mine.filter(v => canonAsset(limitAsset(cfg, v.asset)) === asset).reduce((n, v) => n + v.amount, 0n) };
+}
 function limitOf(cfg: ShieldConfig, asset: string) {
   for (const [k, v] of Object.entries(cfg.limits ?? {})) if (addressKey(k) === addressKey(asset)) return v;
   return undefined;
@@ -220,6 +243,8 @@ export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfi
   if (i >= 0) state.recentPays.splice(i, 1);
   const paid = state.paid?.get(canonAsset(limitAsset(cfg, tx.asset)));
   if (paid) paid.used = less(paid.used, tx.amount);
+  const inv = invoiceKey(tx, cfg), done = inv && state.invoiced?.get(inv.key);
+  if (inv && done != null) state.invoiced!.set(inv.key, less(done, tx.amount));
   if (!inSet(cfg.allowlist, dest)) {              // velocity was only charged for non-allowlisted outflow
     state.movedOut = less(state.movedOut, tx.amount);
     const led = state.perAsset?.get(canonAsset(tx.asset));
@@ -364,6 +389,16 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
       return { allow: false, reason: `payee ${tx.to} is not on the allowlist (strict mode) — only pre-approved payees may receive ${tx.asset}` };
     }
 
+    // 7c'. invoices (0.5.0): a payee the owner invoiced is paid no more than its open invoices in that asset.
+    const inv = invoiceKey(tx, cfg);
+    if (inv) {
+      const done = state?.invoiced?.get(inv.key) ?? 0n;
+      if (done + tx.amount > inv.total) {
+        return { allow: false, reason: inv.total === 0n ? `payment blocked: ${tx.to} has invoices, none of them in ${tx.asset}` :
+          `payment blocked: ${tx.amount} of ${tx.asset} to ${tx.to} is more than its open invoices cover (${inv.total - done} of ${inv.total} left)` };
+      }
+    }
+
     // 7d. drain + velocity for non-allowlisted destinations.
     if (!allowed) {
       const fracBps = tx.balance === 0n ? 0 : Number((tx.amount * 10000n) / tx.balance);
@@ -390,6 +425,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
 
     recordPaid(tx, cfg, state);
+    if (inv && state) (state.invoiced ??= new Map()).set(inv.key, (state.invoiced.get(inv.key) ?? 0n) + tx.amount);
     // 7e. RECORD the dedup key ONLY now, after the action has passed every gate (R8 — a blocked transfer
     //     never pollutes the window, so it can neither be flushed for free nor cause a later false-block).
     if (dedupOn) {

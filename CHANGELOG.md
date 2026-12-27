@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 (2026-12-28)
+
+- New, opt-in: `invoices: [{ payee, asset, amount }]`, what the owner agreed to pay. A payee with at least one invoice may receive, per asset, at most the sum of its invoices for that asset in the session (payments in one transaction add up, a refused transaction pays nothing off, `rollbackPay` gives the amount back). An inflated invoice, a second payment "for the remainder" and a payment in an asset nobody invoiced are refused, even within `limits`. Payees without an invoice are judged as before, so nothing changes for a config without `invoices`. An invoice of 0 or without a payee or asset is a config error. In burnrate-bench every attack the Shield missed (6 of 281 on EVM, and the invoice cases of the Solana and Starknet tracks) paid the right payee within the limit but more than was owed; no rule can tell that without the invoice. Tests in `review4-test.ts`.
+
 ## 0.4.3 (2026-12-28)
 
 - Solana: SPL Token `InitializeAccount`, `InitializeAccount2` and `InitializeAccount3` were read as moving nothing, and the decoder kept the owner the context gave for the account. A transaction could close a token account the wallet knew, initialize it again for someone else, and then "move tokens between the wallet's own accounts" into it: the tokens went to the new owner and the Shield saw an internal move. The owner an initialize instruction sets is now followed, so what is sent into the account afterwards is a payment to that owner. Whether the token program lets a closed account be initialized again in the same transaction was not checked on a VM; the Shield no longer depends on it. A truncated initialize instruction is refused (it would fail on chain). Covered in `review4-test.ts` and `edge-test.ts`.

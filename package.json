@@ -1,6 +1,6 @@
 {
   "name": "burnrate-shield",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Judges what an AI agent asks a wallet to sign, before it is signed.",
   "license": "MIT",
   "type": "module",
