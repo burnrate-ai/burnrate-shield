@@ -3,7 +3,7 @@
 > **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
 
 
-![version](https://img.shields.io/badge/version-0.4.1-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
+![version](https://img.shields.io/badge/version-0.4.2-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 

@@ -102,7 +102,8 @@ const sctx = (o: Partial<SolanaContext> = {}): SolanaContext => ({ wallet: me, p
 const sol = (x: TransactionInstruction[], o = {}) => solanaToProposedTxs(ser(...x), sctx(o)).map(a => [a.kind, a.to, a.asset, a.amount, a.balance, a.slippageBps ?? -1]), stop = (name: string, x: TransactionInstruction[], why: RegExp, o = {}) => { let d; try { sol(x, o); d = { allow: true, reason: "no error" }; } catch (e) { d = { allow: false, reason: (e as Error).message }; } check(name, d, false, why); };
 for (const [name, f] of [["route_v2", route], ["shared_accounts_route_v2", shared]] as const) {
   equal(`jup ${name}`, sol([f(body(100, 1000))]), [["swap", JUPITER, b58(mintA), 100n, 500n, 100]]);
-  equal(`jup ${name}: the platform fee counts as a loss`, sol([f(body(100, 1000, 100, 100))])[0][5], 200);
+  equal(`jup ${name}: the platform fee is a payment to an unlisted account and counts as a loss`, sol([f(body(100, 1000, 100, 100))]), [["spl_transfer", "jupiter-platform-fee", b58(mintA), 1n, 500n, -1], ["swap", JUPITER, b58(mintA), 100n, 500n, 200]]);
+  check(`jup ${name}: a platform fee is refused in strict mode`, inspectSolanaTx(ser(f(body(100, 1000, 100, 100))), sctx(), { allowlist: new Set([JUPITER]), maxFractionBps: 5000 }, newState(0n)), false, /jupiter-platform-fee/);
   equal(`jup ${name}: proceeds for someone else are a payment to them`, sol([f(body(100, 1000), { dst: dstShop })]).map(x => x.slice(0, 4)), [["spl_transfer", b58(shop), b58(mintA), 100n], ["swap", JUPITER, b58(mintA), 100n]]);
   stop(`jup ${name}: more than the balance`, [f(body(501, 1000))], /more than the known balance/); equal(`jup ${name}: the whole balance`, sol([f(body(500, 1000))]).length, 1);
   stop(`jup ${name}: an unapproved output`, [f(body(100, 1000))], /swapTokens/, { swapTokens: [] }); stop(`jup ${name}: source of another mint`, [f(body(100, 1000), { a: mintB })], /source account/); stop(`jup ${name}: source not resolved`, [f(body(100, 1000), { src: evil })], /source account/);
@@ -110,7 +111,7 @@ for (const [name, f] of [["route_v2", route], ["shared_accounts_route_v2", share
   stop(`jup ${name}: another signer's tokens`, [f(body(100, 1000), { user: evil })], /another signer/); for (const quoteOut of [undefined, () => undefined, () => 0n]) stop(`jup ${name}: no usable quote`, [f(body(100, 1000))], /no trusted quote/, { quoteOut });
   equal(`jup ${name}: no minimum at all`, sol([f(body(100, 1000, 10000))], { quoteOut: undefined })[0][5], 10000); equal(`jup ${name}: better than the quote`, sol([f(body(100, 5000))])[0][5], 0); equal(`jup ${name}: slippage is rounded up`, sol([f(body(100, 1000))], { quoteOut: () => 991n })[0][5], 11);
   stop(`jup ${name}: slippage above 100%`, [f(body(100, 1000, 10001))], /malformed/); stop(`jup ${name}: fee above 100%`, [f(body(100, 1000, 0, 10001))], /malformed/); stop(`jup ${name}: truncated`, [f(body(100, 1000).subarray(0, 21))], /truncated Jupiter/); equal(`jup ${name}: just the fixed fields`, sol([f(body(100, 1000).subarray(0, 22))]).length, 1);
-  equal(`jup ${name}: a fee of 100%`, sol([f(body(100, 1000, 0, 10000))])[0][5], 10000);
+  equal(`jup ${name}: a fee of 100%`, sol([f(body(100, 1000, 0, 10000))]).map(x => x[5]), [-1, 10000]);
   equal(`jup ${name}: not read unless the owner allows swaps`, sol([f(body(100, 1000))], { swapTokens: undefined })[0][0], "contract_call");
   equal(`jup ${name}: a maximum amount is not negative`, (() => { try { return sol([f(body((1n << 64n) - 1n, 1000))]); } catch (e) { return (e as Error).message; } })(), "the Jupiter swap spends more than the known balance");
 }

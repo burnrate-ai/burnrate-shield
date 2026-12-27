@@ -312,6 +312,9 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
       const from = of(assetOf(j.mintIn));               // wrapped SOL is measured against all the wallet's SOL
       credit(j.source, -j.amountIn);
       if (dst.owner !== wallet) out.push({ kind: "spl_transfer", to: dst.owner, amount: j.amountIn, ...from });
+      // A platform fee goes to an account of the integrator's, which the swap does not name in a fixed place: a payment of its
+      // share of the input to an address no allowlist matches (2026-12-27; before, it was only counted in the slippage).
+      if (j.feeBps > 0) out.push({ kind: "spl_transfer", to: "jupiter-platform-fee", amount: (j.amountIn * BigInt(j.feeBps) + 9999n) / 10000n, ...from });
       else { credit(j.destination, j.minOut); gain(assetOf(j.mintOut), j.minOut); if (WSOL.has(j.mintOut)) lam.set(j.destination, null); }   // at least minOut arrives
       const quote = ctx.quoteOut?.(j.mintIn, j.mintOut, j.amountIn);
       if (j.minOut > 0n && (quote == null || quote <= 0n)) throw new Error("no trusted quote to judge the swap's minimum output");

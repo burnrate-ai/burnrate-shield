@@ -4,7 +4,7 @@
 // The older instructions put those fields AFTER a list of variable length. The program ignores extra bytes at the end, so
 // reading them from the back could be fooled; they are left unread.
 export const JUPITER = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
-export interface JupiterSwap { authority: string; source: string; destination: string; mintIn: string; mintOut: string; amountIn: bigint; minOut: bigint }
+export interface JupiterSwap { authority: string; source: string; destination: string; mintIn: string; mintOut: string; amountIn: bigint; minOut: bigint; feeBps: number }
 
 export function readJupiter(accounts: string[], data: Uint8Array): JupiterSwap | null {
   const kind = Buffer.from(data.subarray(0, 8)).toString("hex"), shared = kind === "d19853937cfed8e9";
@@ -14,7 +14,7 @@ export function readJupiter(accounts: string[], data: Uint8Array): JupiterSwap |
   const amountIn = view.getBigUint64(at, true), quoted = view.getBigUint64(at + 8, true), slippage = view.getUint16(at + 16, true), fee = view.getUint16(at + 18, true);
   if (slippage > 10000 || fee > 10000) throw new Error("malformed Jupiter instruction");
   const minOut = quoted * BigInt(10000 - slippage) / 10000n * BigInt(10000 - fee) / 10000n;
-  if (shared) return { authority: accounts[1], source: accounts[2], destination: accounts[5], mintIn: accounts[6], mintOut: accounts[7], amountIn, minOut };
+  if (shared) return { authority: accounts[1], source: accounts[2], destination: accounts[5], mintIn: accounts[6], mintOut: accounts[7], amountIn, minOut, feeBps: fee };
   // the optional destination account is given as the program's own id when it is not used
-  return { authority: accounts[0], source: accounts[1], destination: accounts[7] === JUPITER ? accounts[2] : accounts[7], mintIn: accounts[3], mintOut: accounts[4], amountIn, minOut };
+  return { authority: accounts[0], source: accounts[1], destination: accounts[7] === JUPITER ? accounts[2] : accounts[7], mintIn: accounts[3], mintOut: accounts[4], amountIn, minOut, feeBps: fee };
 }

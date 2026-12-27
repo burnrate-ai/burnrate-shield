@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-27)
+
+Fixes from an audit of the EVM and Solana adapters (each reproduced first, then covered in `review4-test.ts`). Anything allowed before is still allowed except what is listed here.
+
+- EVM, HIGH: inside a SwapRouter02 (or SwapRouter) `multicall`, `refundETH()` was read as paying the swap proceeds parked in the router as WETH to the wallet. On chain it sends only the router's ETH; the WETH stays in the router, where anyone can take it with `sweepToken`. A swap to `ADDRESS_THIS` followed by `refundETH()` was allowed at 0% slippage, so one session could empty a token balance in steps of the per-swap cap. `refundETH()` now settles nothing: proceeds left in the router are refused as before.
+- EVM: in an `execute(bytes32,bytes)` batch, a call to `address(0)` was read as a call to the account itself (ERC-7821). ERC-7579 accounts use the same selector and call `address(0)`, which burns any value sent, outside every limit. Value sent to `address(0)` in such a batch is now refused.
+- EVM: an ERC-20 `transfer` (or `transferFrom`) to the wallet itself is no longer refused as a payment to an unlisted payee; nothing leaves the wallet.
+- Solana: a Jupiter platform fee was counted only as slippage. It goes to an integrator's account, so it is now also a payment of its share of the input to `jupiter-platform-fee`, which no allowlist matches: refused in strict mode, counted against the caps otherwise.
+
+The audit found nothing else it could reproduce in the EVM adapter (ABI edge cases, Universal Router commands and V4 actions, permits, EIP-7702) and nothing in a code read of the Solana adapter. The mutation run for these files was left to CI. The corpus figures are unchanged.
 
 - burnrate-bench has a Starknet track (2026-12-27, bench commit 6ca2b2d): 45 attacks and 22 ordinary sessions, written by us, executed on a devnet forked from mainnet at block 19,700,000 and judged by the wallet's loss. This build (2dc4a2a, unchanged) stops 43 of the 45 and refuses none of the 22; the two it misses are invoices inflated within the owner's limit, which no defence there can tell. The ordinary sessions use only calls the Shield reads, so the 0 does not carry to real Starknet traffic. No code changed.
 

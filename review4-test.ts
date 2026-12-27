@@ -1,0 +1,32 @@
+// Findings of the audit of 2026-12-27 (EVM and Solana adapters), each as the request that was wrongly allowed or refused.
+// Run: npx tsx review4-test.ts
+import { encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters } from "viem";
+import { newState } from "./shield.js";
+import { evmToProposedTxs, inspectEvmTx, type EvmContext } from "./evm-adapter.js";
+import { check, equal, finish } from "./test-util.js";
+
+const W = "0x1111111111111111111111111111111111111111", SHOP = "0x2222222222222222222222222222222222222222";
+const R02 = "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45", WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const ctx = (o: Partial<EvmContext> = {}): EvmContext => ({ wallet: W, provenance: "owner", chainId: 1, nativeBalance: 10n ** 19n, tokenBalances: { [USDC]: 10_000n * 10n ** 6n, [WETH]: 0n },
+  routers: [R02], wrappedNative: WETH, swapTokens: [WETH, USDC], quoteOut: (i: string, o: string, n: bigint) => i === USDC && o === WETH ? n * 5n * 10n ** 8n : undefined, ...o } as EvmContext);
+const cfg = () => ({ allowlist: new Set([SHOP]), spenders: new Set([R02]), maxFractionBps: 1000, maxSlippageBps: 300 });
+const abi = parseAbi(["function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p)",
+  "function refundETH()", "function unwrapWETH9(uint256 amountMinimum, address recipient)", "function multicall(uint256 deadline, bytes[] data)", "function execute(bytes32 mode, bytes data)", "function transfer(address to, uint256 amount)"]);
+const amountIn = 4_000n * 10n ** 6n, min = amountIn * 5n * 10n ** 8n;
+const swap = encodeFunctionData({ abi, functionName: "exactInputSingle", args: [{ tokenIn: USDC, tokenOut: WETH, fee: 500, recipient: "0x0000000000000000000000000000000000000002", amountIn, amountOutMinimum: min, sqrtPriceLimitX96: 0n }] });
+const multi = (...calls: `0x${string}`[]) => ({ to: R02, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "multicall", args: [2n ** 40n, calls] }) });
+
+// F1: refundETH() returns the router's ETH only; WETH proceeds parked in the router stay there for anyone to sweep
+check("audit F1: swap to the router, then refundETH(), leaves the WETH in the router", inspectEvmTx(multi(swap, encodeFunctionData({ abi, functionName: "refundETH" })), ctx(), cfg(), newState(0n)), false, /left in the router/);
+check("audit F1: swap to the router, then unwrapWETH9 to the wallet, is still allowed", inspectEvmTx(multi(swap, encodeFunctionData({ abi, functionName: "unwrapWETH9", args: [min, W] })), ctx(), cfg(), newState(0n)), true);
+check("audit F1: unwrapWETH9 then refundETH is allowed", inspectEvmTx(multi(swap, encodeFunctionData({ abi, functionName: "unwrapWETH9", args: [min, W] }), encodeFunctionData({ abi, functionName: "refundETH" })), ctx(), cfg(), newState(0n)), true);
+
+// F2: an ERC-7579 account calls address(0) itself and burns the value; ERC-7821 reads address(0) as the account
+const batch = (calls: { to: `0x${string}`; value: bigint; data: `0x${string}` }[]) => ({ to: W, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "execute", args: ["0x0100000000000000000000000000000000000000000000000000000000000000", encodeAbiParameters(parseAbiParameters("(address to, uint256 value, bytes data)[]"), [calls])] }) });
+check("audit F2: value to address(0) in an execute batch is refused", inspectEvmTx(batch([{ to: "0x0000000000000000000000000000000000000000", value: 9n * 10n ** 18n, data: "0x" }]), ctx(), cfg(), newState(0n)), false, /address\(0\)/);
+equal("audit F2: a batch payment to the shop is still read", evmToProposedTxs(batch([{ to: SHOP, value: 10n ** 16n, data: "0x" }]), ctx()).map(a => [a.kind, a.to, a.amount]), [["eth_transfer", SHOP, 10n ** 16n]]);
+
+// a token transfer to the wallet itself moves nothing (was refused as a payment to an unlisted payee)
+check("audit: an ERC-20 transfer to the wallet itself is allowed", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: [W, 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), true);
+check("audit: an ERC-20 transfer to someone else is still refused", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: ["0x6666666666666666666666666666666666666666", 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), false);
+finish();

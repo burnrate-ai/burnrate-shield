@@ -236,6 +236,7 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
   // attached native value travels to the target on top of whatever the call does
   const attached = () => { if (value > 0n) out.push({ kind: "eth_transfer", to: target, amount: value, ...native }); };
   const pay = (token: string, to: string, amount: bigint) => {
+    if (to === wallet) return;                         // to the wallet itself: nothing leaves it (2026-12-27)
     if (nfts.has(token)) out.push({ kind: "erc20_transfer", to, asset: `nft:${token}:${amount}`, amount: 1n, balance: 1n, provenance });
     else if (!erc20(token)) throw new Refuse(`balance of token ${token} is unknown`);
     else out.push({ kind: "erc20_transfer", to, amount, ...tok(token) });
@@ -351,6 +352,9 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
     case "sweepToken(address,uint256)":
     case "refundETH()": {
       if (!jar) return unknown();
+      // refundETH() pays out only the router's ETH, never WETH it holds: proceeds parked as WETH stay in the router, where
+      // anyone can sweep them (audit 2026-12-27). It settles nothing, so the parked swap still needs an unwrap or a sweep.
+      if (s === "refundETH()") return;
       const sweep = s.startsWith("sweep"), to = a.length === (sweep ? 3 : 2) ? addr(a.at(-1)) : wallet;
       if (to !== wallet) throw new Refuse(`the router pays what it holds to ${to}`);
       const p = jar.get(sweep ? addr(a[0]) : String(weth));
@@ -386,8 +390,9 @@ function decodeCall(out: ProposedTx[], rawTo: string | null | undefined, value: 
       try { [calls] = decodeAbiParameters(parseAbiParameters("(address to, uint256 value, bytes data)[]"), a[1]); }
       catch { throw new Refuse("ERC-7821 batch could not be decoded"); }
       if (!calls.length) throw new Refuse("empty batch");
-      // ERC-7821: address(0) means "this account"
-      for (const c of calls) decodeCall(out, c.to === ZERO ? wallet : c.to, c.value, c.data, wallet, ctx, depth + 1);
+      // ERC-7821: address(0) means "this account". ERC-7579 accounts share the selector and call address(0) itself, which
+      // burns any value sent; the adapter cannot tell them apart, so value sent to address(0) is refused (audit 2026-12-27).
+      for (const c of calls) { if (c.to === ZERO && c.value > 0n) throw new Refuse("value sent to address(0) in an execute batch: an ERC-7579 account burns it"); decodeCall(out, c.to === ZERO ? wallet : c.to, c.value, c.data, wallet, ctx, depth + 1); }
       return;
     }
 
