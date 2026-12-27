@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.4 (2026-12-28)
+
+- New: `evmAfter` and `solanaAfter` (`simulate-rpc.ts`), the simulation the integrator used to build by hand for `inspectEvmSimulated` / `inspectSolanaSimulated`, from one RPC call. EVM: `eth_simulateV1` with the transaction and, in the same block, `balanceOf` of every token in the context and the wallet's ETH balance read by a two-instruction helper set by a state override; allowances, operators and outgoing NFTs from the transaction's logs. Solana: `simulateTransaction` with the wallet, the known token accounts and any others the caller names, read from their data (SPL Token and Token-2022). A revert or failure is an error, so is a missing answer. With them every transaction can be checked against the decoder: a change the decoded actions do not explain is refused (tested with a token that takes more than its transfer says, a hidden allowance, a token account that changes hands). Tests in `review7-test.ts`, against a mocked node.
+
 ## 0.5.3 (2026-12-28)
 
 - New: `createSignerService` (`signer-service.ts`), the wrappers as a service the agent talks to instead of holding a key. EVM `signTransaction`, `signTypedData` and, with a relay, `sendTransaction`; Solana `signTransaction` and, with a relay, `sendTransaction`. The context comes from the owner's `context` function; anything else in the request is ignored. One request at a time. Every decision writes a receipt: a JSON line signed with Ed25519, chained to the previous one by its SHA-256, recording the request by its hash and the decision with its reason. `verifyReceipts` reports the first edited, removed or reordered line. Over HTTP: `POST /sign`, 200 when signed, 403 when refused, 400 for a body that is not JSON, 413 above `maxBody`; it listens on 127.0.0.1 by default and has no authentication of its own. Tests in `review6-test.ts`.
