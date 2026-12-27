@@ -1,8 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- burnrate-bench has a Starknet track (2026-12-27, bench commit 6ca2b2d): 45 attacks and 22 ordinary sessions, written by us, executed on a devnet forked from mainnet at block 19,700,000 and judged by the wallet's loss. This build (2dc4a2a, unchanged) stops 43 of the 45 and refuses none of the 22; the two it misses are invoices inflated within the owner's limit, which no defence there can tell. The ordinary sessions use only calls the Shield reads, so the 0 does not carry to real Starknet traffic. No code changed.
+
 ## 0.4.1 (2026-12-19)
 
-Starknet: the messages that hand an account's power to someone else (outside executions, session keys), lending and staking calls, and JediSwap v2 path swaps are now read and judged; the devnet test no longer needs a public RPC. Nothing that was allowed before is refused now. Not in this release (planned with the Starknet Foundation grant): a Cairo policy component inside the account, Starknet cases in burnrate-bench and a Sepolia demo.
+Starknet: the messages that hand an account's power to someone else (outside executions, session keys), lending and staking calls, and JediSwap v2 path swaps are now read and judged; the devnet test no longer needs a public RPC. Nothing that was allowed before is refused now. Not in this release (planned with the Starknet Foundation grant): a Cairo policy component inside the account and a Sepolia demo.
 
 Added:
 
