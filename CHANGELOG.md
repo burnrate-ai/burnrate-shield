@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.5 (2026-12-28)
+
+- New: mandates (`mandates.ts`). The owner signs, with their own key, an EIP-712 message per mandate: the wallet, one payee, one asset, the most it may receive, an expiry, a nonce and a purpose. `withMandates` turns those that verify into allowlist entries and invoices (0.5.0) and lists the ones it dropped with the reason. The agent cannot create or widen one: editing any field after signing breaks the signature. Payees and assets are named as the decoders name them, so one format serves every chain. Tests in `review8-test.ts`.
+
 ## 0.5.4 (2026-12-28)
 
 - New: `evmAfter` and `solanaAfter` (`simulate-rpc.ts`), the simulation the integrator used to build by hand for `inspectEvmSimulated` / `inspectSolanaSimulated`, from one RPC call. EVM: `eth_simulateV1` with the transaction and, in the same block, `balanceOf` of every token in the context and the wallet's ETH balance read by a two-instruction helper set by a state override; allowances, operators and outgoing NFTs from the transaction's logs. Solana: `simulateTransaction` with the wallet, the known token accounts and any others the caller names, read from their data (SPL Token and Token-2022). A revert or failure is an error, so is a missing answer. With them every transaction can be checked against the decoder: a change the decoded actions do not explain is refused (tested with a token that takes more than its transfer says, a hidden allowance, a token account that changes hands). Tests in `review7-test.ts`, against a mocked node.
