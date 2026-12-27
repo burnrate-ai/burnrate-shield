@@ -52,3 +52,15 @@ jobs:
       - run: curl -s localhost:9545/ | tee /dev/stderr | grep -q '"misses":0'
       - if: failure()
         run: cat origin.log | tail -50
+  onchain-evm:
+    # BurnrateGuard, the Safe transaction guard in onchain/evm, with Foundry (unit and fuzz tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: onchain/evm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge install foundry-rs/forge-std@v1.9.4 --no-git
+      - run: forge build
+      - run: forge test -vv

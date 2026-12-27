@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.6 (2026-12-28)
+
+- New: `onchain/evm/src/BurnrateGuard.sol`, a Safe transaction guard that enforces on chain the limits that must survive a compromise of everything off chain: Call only (no delegatecall), listed targets, ETH and ERC-20 `transfer` / `transferFrom` from the Safe only to listed payees and within a daily limit per asset (an asset without a limit cannot be paid out), `approve` only to listed spenders and up to a cap per token (revoking is always allowed, `increaseAllowance` is refused because repeated it passes any cap), `gasPrice` 0 (no refund to a relayer), calldata of exactly the expected length (no hidden second meaning, dirty addresses revert), and calls to the Safe itself only when the guard's owner cleared that exact calldata, once. 28 Foundry tests including a fuzz test of the daily limit, in a new CI job. Not audited; the npm package is unchanged.
+
 ## 0.5.5 (2026-12-28)
 
 - New: mandates (`mandates.ts`). The owner signs, with their own key, an EIP-712 message per mandate: the wallet, one payee, one asset, the most it may receive, an expiry, a nonce and a purpose. `withMandates` turns those that verify into allowlist entries and invoices (0.5.0) and lists the ones it dropped with the reason. The agent cannot create or widen one: editing any field after signing breaks the signature. Payees and assets are named as the decoders name them, so one format serves every chain. Tests in `review8-test.ts`.
