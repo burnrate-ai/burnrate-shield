@@ -7,6 +7,7 @@ import { Keypair, PublicKey, SystemProgram, Transaction, TransactionMessage, Ver
 import { newState, type ShieldConfig } from "./shield.js";
 import { guardAccount, type GuardOptions } from "./guard-viem.js";
 import { guardSolana } from "./guard-solana.js";
+import { privateSolanaSender } from "./private-send.js";
 import { ShieldRefusal } from "./refusal.js";
 import { check, equal, finish } from "./test-util.js";
 
@@ -78,6 +79,11 @@ const s = guardSolana(addr, sopts());
 { const t = new Transaction({ feePayer: me.publicKey, recentBlockhash } as any).add(ix(shop, 6)), d = await attempt(() => s.signTransaction(t.serialize({ requireAllSignatures: false }).toString("base64"))); check("sol: a legacy payment is signed", d, true); equal("sol: web3.js accepts it", Transaction.from(d.value).verifySignatures(), true); }
 { const t = v0(shop, 7, other), d = await attempt(() => s.signTransaction(t.serialize())), r = VersionedTransaction.deserialize(d.value); equal("sol: the wallet signs in its own place", [r.signatures[0].every(x => x === 0), good(r.message.serialize(), r.signatures[1])], [true, true]); }
 check("sol: a payment to a stranger", await attempt(() => s.signTransaction(v0(evil, 5).serialize())), false, /not on the allowlist/);
+{ const posted: any[] = [], relay = { url: "https://jito.example/api/v1/transactions", maxSlippageBps: 600, fetch: (async (_u: any, init: any) => { posted.push(JSON.parse(init.body)); return { json: async () => ({ jsonrpc: "2.0", id: 1, result: "sig1" }) }; }) as any };
+  const p = privateSolanaSender(addr, { ...sopts(), relay });
+  equal("sol private: a payment is sent through the relay, only its signature comes back", [await p.sendTransaction(v0(shop, 5).serialize()), posted[0]?.method, posted[0]?.params[1]?.encoding], ["sig1", "sendTransaction", "base64"]);
+  const t = VersionedTransaction.deserialize(Buffer.from(posted[0].params[0], "base64")); equal("sol private: what was posted is signed by the wallet", good(t.message.serialize(), t.signatures[0]), true);
+  check("sol private: a payment to a stranger is refused on this path too", await attempt(() => p.sendTransaction(v0(evil, 5).serialize())), false, /not on the allowlist/); }
 check("sol: the same payment twice", await attempt(() => s.signTransaction(v0(shop, 5).serialize())), false, /duplicate/);
 check("sol: one bad transaction in a list", await attempt(() => s.signAllTransactions([v0(shop, 20).serialize(), v0(evil, 21).serialize()])), false, /not on the allowlist/);
 check("sol: the good one was not recorded", await attempt(() => s.signAllTransactions([v0(shop, 20).serialize(), v0(shop, 22).serialize()])), true);

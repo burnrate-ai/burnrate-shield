@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 (2026-12-28)
+
+- New: `privateEvmSender` and `privateSolanaSender` (`private-send.ts`). They judge a transaction like the wrappers, sign it and post it to a private relay (`eth_sendRawTransaction`, or Solana `sendTransaction` in base64), returning only the hash: the caller never gets the signed bytes. On this path swaps may accept the relay's `maxSlippageBps`, because a sandwich bot does not see a transaction before it lands. Everything else is judged as before; the relay must be https; an error from the relay is an error. It addresses the ordinary trades refused for a slippage between 3% and the relay's limit (in burnrate-bench 18 of the 63 refused trades accept 3–100% less than the quote); swaps with no minimum at all (29) stay refused. Tests in `review5-test.ts` and `guard-test.ts`.
+
 ## 0.5.1 (2026-12-28)
 
 - New, opt-in: `escalate`, a set of rules the owner would rather be asked about than have refuse: `slippage`, `swap_size`, `swap_loss`, `unlimited_approval` (for a listed spender), `limit` and `invoice`. A transaction refused only by those rules comes back with `escalate: true`, the request (and on Starknet the hash) and `approve()`; nothing is recorded in the session until `approve()` is called, once. A stranger, a handover, an undecoded call, an untrusted instruction or a failed decode are never escalated, and a transaction that has one of them next to an escalated action is refused as a whole. Any other rule name is a config error. `guardAccount` and `guardSolana` take `onEscalate(reason, method)`: only `true` signs. Decisions also name the escalatable `rule` that refused them. Without `escalate` nothing changes. Tests in `review5-test.ts`.

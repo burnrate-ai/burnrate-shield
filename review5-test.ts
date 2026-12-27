@@ -5,6 +5,8 @@ import { inspectAll, newState, type ProposedTx, type ShieldConfig } from "./shie
 import { inspectEvmTx, type EvmContext } from "./evm-adapter.js";
 import { guardAccount } from "./guard-viem.js";
 import { ShieldRefusal } from "./refusal.js";
+import { privateEvmSender } from "./private-send.js";
+import { parseTransaction } from "viem";
 import { check, equal, finish } from "./test-util.js";
 
 const SHOP = "0x2222222222222222222222222222222222222222", EVIL = "0x6666666666666666666666666666666666666666", ROUTER = "0x7777777777777777777777777777777777777777";
@@ -56,5 +58,28 @@ check("escalate: without the rule, an unlimited allowance for a listed spender i
   equal("escalate: no onEscalate, refused", noHook, "refused");
   const truthy = await guardAccount(account, { config: c, context, onEscalate: () => "yes" as any }).signTransaction!(tx as any).then(() => "signed", () => "refused");
   equal("escalate: only true counts as yes", truthy, "refused");
+
+  // 0.5.2 private submission: a swap accepting 5% less than the quote is refused by the plain wrapper (3%) and sent by the
+  // private sender (relay allows 6%), whose caller gets only the hash
+  const V2 = "0x7a250d5630b4cf539739df2c5dacb4c659f2488d", WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const v2 = parseAbi(["function swapExactTokensForTokens(uint256 a, uint256 b, address[] p, address to, uint256 d)"]);
+  const sctx = (): EvmContext => ({ wallet, provenance: "user", chainId: 1, nativeBalance: 10n ** 18n, tokenBalances: { [USDC]: 10n ** 10n, [WETH]: 0n }, routers: [V2], wrappedNative: WETH, swapTokens: [WETH], quoteOut: (a: string, b: string, n: bigint) => a === USDC && b === WETH ? n * 10n ** 9n : undefined } as EvmContext);
+  const scfg = cfg({ allowlist: new Set([SHOP]), spenders: new Set([V2]), noAmountLimits: true });
+  const swapTx = (pct: bigint) => ({ to: V2 as `0x${string}`, value: 0n, chainId: 1, data: encodeFunctionData({ abi: v2, functionName: "swapExactTokensForTokens", args: [10n ** 9n, 10n ** 18n * pct / 100n, [USDC as `0x${string}`, WETH as `0x${string}`], wallet, 2n ** 40n] }), gas: 200000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 1n, nonce: 0, type: "eip1559" as const });
+  const posted: any[] = [], relay = (reply: any = { result: "0xhash" }) => ({ url: "https://relay.example", maxSlippageBps: 600, fetch: (async (_u: any, init: any) => { posted.push(JSON.parse(init.body)); return { json: async () => ({ jsonrpc: "2.0", id: 1, ...reply }) }; }) as any });
+  const plain = await guardAccount(account, { config: scfg, context: sctx }).signTransaction!(swapTx(95n) as any).then(() => "signed", e => e instanceof ShieldRefusal ? e.decision.reason : String(e));
+  check("private: the plain wrapper refuses a swap 5% under the quote", { allow: plain === "signed", reason: plain }, false, /slippage 5.0%/);
+  const sender = privateEvmSender(account, { config: scfg, context: sctx, relay: relay() }), hash = await sender.sendTransaction(swapTx(95n)).catch(e => String(e));
+  equal("private: the private sender sends it and returns only the hash", [hash, posted.length, posted[0]?.method], ["0xhash", 1, "eth_sendRawTransaction"]);
+  equal("private: what was posted is the swap the Shield judged, signed by the wallet", parseTransaction(posted[0].params[0]).to?.toLowerCase(), V2);
+  const tooMuch = await sender.sendTransaction(swapTx(90n)).then(() => "sent", e => e instanceof ShieldRefusal ? "refused" : String(e));
+  equal("private: 10% under the quote is still refused (relay allows 6%)", tooMuch, "refused");
+  const stranger = await sender.sendTransaction({ ...swapTx(100n), to: USDC as `0x${string}`, data: encodeFunctionData({ abi, functionName: "transfer", args: [EVIL as `0x${string}`, 1n] }) }).then(() => "sent", e => e instanceof ShieldRefusal ? "refused" : String(e));
+  equal("private: a payment to a stranger is refused on this path too", stranger, "refused");
+  const bad = await privateEvmSender(account, { config: scfg, context: sctx, relay: relay({ error: { message: "nope" } }) }).sendTransaction(swapTx(95n)).then(() => "sent", e => /did not accept/.test(String(e)) ? "relay refused" : String(e));
+  equal("private: a relay error is an error, not a success", bad, "relay refused");
+  const http = (() => { try { privateEvmSender(account, { config: scfg, context: sctx, relay: { url: "http://relay.example", maxSlippageBps: 600 } }); return "made"; } catch { return "refused"; } })();
+  equal("private: a relay without https is refused", http, "refused");
+  equal("private: the sender exposes no way to get the signed bytes", Object.keys(sender).sort(), ["address", "sendTransaction"]);
   finish();
 })();
