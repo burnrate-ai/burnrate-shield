@@ -558,12 +558,12 @@ export function markRouters(actions: ProposedTx[], ctx: EvmContext): ProposedTx[
 export function inspectEvmTx(raw: EvmTx, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTx> {
   let request: EvmTx = {};
   const d = inspectAll(() => markRouters(evmToProposedTxs(request = freezeRequest(raw, ctx), ctx), ctx), ctx.provenance, cfg, state, () => evmFee(request, ctx), evmNames(ctx));
-  return d.allow ? { ...d, request } : d;
+  return d.allow || d.escalate ? { ...d, request } : d;
 }
 export function inspectEvmTypedData(raw: EvmTypedData, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTypedData> {
   let td: EvmTypedData | undefined;
   const d = inspectAll(() => markRouters(evmTypedDataToProposedTxs(td = structuredClone(raw), ctx), ctx), ctx.provenance, cfg, state, undefined, evmNames(ctx));
-  return d.allow ? { ...d, request: freeze(td) } : d;
+  return d.allow || d.escalate ? { ...d, request: freeze(td) } : d;
 }
 // Signing an EIP-7702 authorization on its own. Anyone who holds the signature can put it into a transaction, so it is
 // judged exactly like a transaction that carries it.
@@ -575,5 +575,5 @@ export function inspectEvmAuthorization(raw: EvmAuthorization, ctx: EvmContext, 
     if (auth.chainId == null) throw new Refuse("the authorization names no chain");
     return evmToProposedTxs({ to: ctx.wallet, authorizationList: [auth] }, ctx);
   }, ctx.provenance, cfg, state, undefined, evmNames(ctx));
-  return d.allow ? { ...d, request: freeze(auth) } : d;
+  return d.allow || d.escalate ? { ...d, request: freeze(auth) } : d;
 }

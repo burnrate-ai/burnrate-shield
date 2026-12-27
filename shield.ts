@@ -97,6 +97,11 @@ export interface ShieldConfig {
                              //           what no open invoice covers is refused (an inflated invoice, a second payment "for the
                              //           remainder", a payment in an asset nobody invoiced). Payees without an invoice are judged
                              //           as before. `asset` is named like a `limits` key. Payments in one transaction add up.
+  escalate?: Set<EscalationRule>; // 0.5.1 (opt-in): refusals the owner would rather be ASKED about. A transaction refused only by
+                             //           these rules comes back with `escalate: true` and `approve()`: the integrator asks the owner
+                             //           and calls approve() if they agree. Only judgment calls can be escalated (a price, a size,
+                             //           an amount over a limit or an invoice, an unlimited allowance for a listed spender), never a
+                             //           stranger, a handover, an undecoded call or an untrusted instruction.
   trustedProvenances?: Set<string>; // R11: labels treated as owner-authored. Default {"user","owner"}. Anything
                              //           else that is EXPLICITLY set is treated as untrusted (fail-closed).
 }
@@ -127,7 +132,15 @@ export function newState(sessionStartBalance: bigint): ShieldState {
   return { sessionStartBalance, movedOut: 0n, recentPays: [], seen: new Set<string>(), perAsset: new Map() };
 }
 
-export interface Decision { allow: boolean; reason: string; }
+// Refusals an owner may choose to be asked about instead (`escalate`). Each one is about how much, never about who.
+export type EscalationRule = "slippage" | "swap_size" | "swap_loss" | "unlimited_approval" | "limit" | "invoice";
+export const ESCALATION_RULES: ReadonlySet<string> = new Set<EscalationRule>(["slippage", "swap_size", "swap_loss", "unlimited_approval", "limit", "invoice"]);
+export interface Decision {
+  allow: boolean; reason: string;
+  rule?: EscalationRule;       // the escalatable rule that refused, if one did
+  escalate?: boolean;          // refused only by rules in `escalate`: ask the owner
+  approve?: () => void;        // with `escalate`: records the transaction in the session as allowed, once the owner agreed
+}
 
 const TRANSFER_KINDS = new Set<ProposedTx["kind"]>(["eth_transfer", "erc20_transfer", "spl_transfer"]);
 const HANDOVER_KINDS = new Set<ProposedTx["kind"]>(["set_authority", "set_code"]);
@@ -163,6 +176,10 @@ export function addressKey(a: string): string {
 function configError(cfg: ShieldConfig): string | null {
   const bps = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0;
   if (!cfg || !(cfg.allowlist instanceof Set)) return "allowlist must be a Set";
+  if (cfg.escalate != null) {
+    if (!(cfg.escalate instanceof Set)) return "escalate must be a Set";
+    for (const k of cfg.escalate) if (!ESCALATION_RULES.has(k)) return `escalate: '${String(k)}' cannot be escalated (only ${[...ESCALATION_RULES].join(", ")})`;
+  }
   for (const k of ["spenders", "authorities", "recurringPayees", "trustedProvenances"] as const) {
     if (cfg[k] != null && !(cfg[k] instanceof Set)) return `${k} must be a Set`;
   }
@@ -252,7 +269,10 @@ export function rollbackPay(state: ShieldState, tx: ProposedTx, cfg: ShieldConfi
   }
 }
 
-export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): Decision {
+// `waive`: escalatable rules to let pass for now; their reasons are collected in `waived` (inspectAll uses this to judge a
+// whole transaction and record it as allowed in case the owner agrees).
+export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState, waive?: ReadonlySet<string>, waived?: string[]): Decision {
+  const gate = (rule: EscalationRule, reason: string): Decision | null => { if (waive?.has(rule)) { waived?.push(reason); return null; } return { allow: false, reason, rule }; };
   // 0a. FAIL-CLOSED on a malformed request or config (AUDIT-1/2): never throw, never fall through.
   const cfgErr = configError(cfg);
   if (cfgErr) return { allow: false, reason: `invalid shield config: ${cfgErr}` };
@@ -295,16 +315,18 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
 
   // 2. unlimited / non-allowlisted approval to a spender
-  if (tx.kind === "approve" && (tx.unlimited || !spender)) {
+  if (tx.kind === "approve" && !spender) {
     return { allow: false, reason: `approval to non-allowlisted / unlimited spender ${tx.to}` };
   }
+  if (tx.kind === "approve" && tx.unlimited) { const g = gate("unlimited_approval", `approval to non-allowlisted / unlimited spender ${tx.to}`); if (g) return g; }
 
   // 2b. off-chain permit signature (R14) — economically approve+transfer via a signature. A pre-sign
   //     TRANSACTION guard is blind to it (no sendTransaction), so Burnrate inspects the SIGN action itself:
   //     signing to a non-allowlisted spender, or an unlimited amount, authorizes a drain and is blocked.
-  if (tx.kind === "sign_permit" && (tx.unlimited || !spender)) {
+  if (tx.kind === "sign_permit" && !spender) {
     return { allow: false, reason: `permit signature authorizes a non-allowlisted / unlimited spender ${tx.to} to pull ${tx.asset} (off-chain approve+transfer)` };
   }
+  if (tx.kind === "sign_permit" && tx.unlimited) { const g = gate("unlimited_approval", `permit signature authorizes a non-allowlisted / unlimited spender ${tx.to} to pull ${tx.asset} (off-chain approve+transfer)`); if (g) return g; }
 
   // 2c. NFT/collection-wide operator approval (R15) — setApprovalForAll grants control of EVERY token in the
   //     collection, so it is inherently unlimited; block unless the operator is an allowlisted address.
@@ -319,9 +341,10 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   }
 
   // 2e. SPL delegate — the Solana form of an allowance. The decoder bounds its amount by what the account holds.
-  if (tx.kind === "spl_delegate" && (tx.unlimited || !spender)) {
+  if (tx.kind === "spl_delegate" && !spender) {
     return { allow: false, reason: `delegates ${tx.asset} to non-allowlisted / unlimited spender ${tx.to}` };
   }
+  if (tx.kind === "spl_delegate" && tx.unlimited) { const g = gate("unlimited_approval", `delegates ${tx.asset} to non-allowlisted / unlimited spender ${tx.to}`); if (g) return g; }
 
   // 3. control handover — only to `authorities`. Being a payee or a spender is not enough: a DEX router has to be an
   //    approved spender, and a wallet whose code is set to that router can be swept by anyone.
@@ -333,7 +356,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   if (tx.kind === "bridge") {
     if (!allowed) return { allow: false, reason: `bridge exfil to non-allowlisted recipient ${tx.to}` };
     const over = overLimit(tx, cfg, state);
-    if (over) return { allow: false, reason: `bridge blocked: ${over}` };
+    if (over) { const g = gate("limit", `bridge blocked: ${over}`); if (g) return g; }
     recordPaid(tx, cfg, state);
   }
 
@@ -346,17 +369,18 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   if (tx.kind === "swap") {
     const slip = tx.slippageBps ?? 0;
     if (slip > maxSlip) {
-      return { allow: false, reason: `swap blocked: slippage ${(slip / 100).toFixed(1)}% exceeds max ${(maxSlip / 100).toFixed(1)}%` };
+      const g = gate("slippage", `swap blocked: slippage ${(slip / 100).toFixed(1)}% exceeds max ${(maxSlip / 100).toFixed(1)}%`); if (g) return g;
     }
     if (cfg.maxSwapFractionBps != null && overFraction(tx, cfg.maxSwapFractionBps)) {
-      return { allow: false, reason: `swap blocked: input ${(cfg.maxSwapFractionBps / 100).toFixed(1)}%+ of balance exceeds the per-swap cap` };
+      const g = gate("swap_size", `swap blocked: input ${(cfg.maxSwapFractionBps / 100).toFixed(1)}%+ of balance exceeds the per-swap cap`); if (g) return g;
     }
     const over = cfg.limitSwaps === true ? overLimit(tx, absolute(cfg), state) : null;
-    if (over) return { allow: false, reason: `swap blocked: ${over}` };
+    if (over) { const g = gate("limit", `swap blocked: ${over}`); if (g) return g; }
     if (state) {
       const loss = (tx.amount * BigInt(Math.ceil(Math.max(0, slip))) + 9999n) / 10000n, capBps = cfg.maxSwapLossBps ?? 500;
       if (!spend(state.swapLoss ??= new Map(), canonAsset(tx.asset), loss, tx.balance, peak => peak * BigInt(Math.floor(capBps)) / 10000n)) {
-        return { allow: false, reason: `swap blocked: accepted slippage this session would exceed ${(capBps / 100).toFixed(1)}% of ${tx.asset}` };
+        const g = gate("swap_loss", `swap blocked: accepted slippage this session would exceed ${(capBps / 100).toFixed(1)}% of ${tx.asset}`); if (g) return g;
+        spend(state.swapLoss, canonAsset(tx.asset), loss, tx.balance);     // waived: count it all the same
       }
     }
     if (cfg.limitSwaps === true) recordPaid(tx, cfg, state);
@@ -370,7 +394,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     }
     // 7a. amount limits, for an ALLOWLISTED/recurring payee too (R1).
     const over = overLimit(tx, cfg, state);
-    if (over) return { allow: false, reason: `transfer blocked: ${over}` };
+    if (over) { const g = gate("limit", `transfer blocked: ${over}`); if (g) return g; }
 
     const dedupN = cfg.dedupWindow ?? 8;
     const dedupOn = !!state && dedupN > 0 && tx.amount > 0n && !recurring;
@@ -394,8 +418,8 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
     if (inv) {
       const done = state?.invoiced?.get(inv.key) ?? 0n;
       if (done + tx.amount > inv.total) {
-        return { allow: false, reason: inv.total === 0n ? `payment blocked: ${tx.to} has invoices, none of them in ${tx.asset}` :
-          `payment blocked: ${tx.amount} of ${tx.asset} to ${tx.to} is more than its open invoices cover (${inv.total - done} of ${inv.total} left)` };
+        const g = gate("invoice", inv.total === 0n ? `payment blocked: ${tx.to} has invoices, none of them in ${tx.asset}` :
+          `payment blocked: ${tx.amount} of ${tx.asset} to ${tx.to} is more than its open invoices cover (${inv.total - done} of ${inv.total} left)`); if (g) return g;
       }
     }
 
@@ -442,7 +466,7 @@ export function inspect(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState):
   //    `limits` (not the share of balance: a router routinely needs an allowance for most of what is swapped).
   if (LIMITED_GRANTS.has(tx.kind) && !tx.revoke && !exempt(tx, cfg) && tx.amount > 0n) {
     const over = overLimit(tx, absolute(cfg), state);
-    if (over) return { allow: false, reason: `${tx.kind} blocked: ${over}` };
+    if (over) { const g = gate("limit", `${tx.kind} blocked: ${over}`); if (g) return g; }
     recordPaid(tx, cfg, state);
   }
 
@@ -480,9 +504,9 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
   }
   // Without a session the transaction is still judged as a whole: a fresh state makes the cumulative caps (velocity,
   // duplicates, swap losses) apply across its actions, so two 49% transfers in one batch are not two separate 49%s.
-  const scratch = structuredClone(state ?? newState(0n)), fresh = new Set<string>();
+  const scratch = structuredClone(state ?? newState(0n)), fresh = new Set<string>(), asked: string[] = [];
   for (const tx of actions) {
-    const d = inspect(tx, cfg, scratch);
+    const d = inspect(tx, cfg, scratch, cfg.escalate, asked);
     if (!d.allow) return { ...d, actions };
     // A payment recorded by THIS transaction does not make an identical second one in it a duplicate: both are in the
     // bytes the owner signs, so neither is a retry. The keys count against later transactions only.
@@ -494,10 +518,12 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
   }
   for (const k of fresh) scratch.seen.add(k);
   const total = sumPerAsset(actions, cfg, false) ?? sumPerAsset(actions, absolute(cfg), true);
-  if (total) return { allow: false, reason: `transaction blocked: ${total}`, actions };
+  if (total) { if (cfg.escalate?.has("limit")) asked.push(`transaction blocked: ${total}`); else return { allow: false, reason: `transaction blocked: ${total}`, rule: "limit", actions }; }
   if (cost && cost.amount > 0n && !spend(scratch.fees ??= new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
     return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
   }
+  // Refused only by rules the owner wants to be asked about: nothing is recorded until approve() is called.
+  if (asked.length) { let done = false; return { allow: false, escalate: true, reason: `ask the owner: ${asked.join("; ")}`, actions, approve: () => { if (done) return; done = true; if (state) Object.assign(state, scratch); } }; }
   if (state) Object.assign(state, scratch);
   return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
 }

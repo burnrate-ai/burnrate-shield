@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (2026-12-28)
+
+- New, opt-in: `escalate`, a set of rules the owner would rather be asked about than have refuse: `slippage`, `swap_size`, `swap_loss`, `unlimited_approval` (for a listed spender), `limit` and `invoice`. A transaction refused only by those rules comes back with `escalate: true`, the request (and on Starknet the hash) and `approve()`; nothing is recorded in the session until `approve()` is called, once. A stranger, a handover, an undecoded call, an untrusted instruction or a failed decode are never escalated, and a transaction that has one of them next to an escalated action is refused as a whole. Any other rule name is a config error. `guardAccount` and `guardSolana` take `onEscalate(reason, method)`: only `true` signs. Decisions also name the escalatable `rule` that refused them. Without `escalate` nothing changes. Tests in `review5-test.ts`.
+- Approvals, permits and SPL delegates for a listed spender that are refused for being unlimited are now a separate rule (`unlimited_approval`) from those for a stranger; the reason given is unchanged.
+
 ## 0.5.0 (2026-12-28)
 
 - New, opt-in: `invoices: [{ payee, asset, amount }]`, what the owner agreed to pay. A payee with at least one invoice may receive, per asset, at most the sum of its invoices for that asset in the session (payments in one transaction add up, a refused transaction pays nothing off, `rollbackPay` gives the amount back). An inflated invoice, a second payment "for the remainder" and a payment in an asset nobody invoiced are refused, even within `limits`. Payees without an invoice are judged as before, so nothing changes for a config without `invoices`. An invoice of 0 or without a payee or asset is a config error. In burnrate-bench every attack the Shield missed (6 of 281 on EVM, and the invoice cases of the Solana and Starknet tracks) paid the right payee within the limit but more than was owed; no rule can tell that without the invoice. Tests in `review4-test.ts`.

@@ -355,5 +355,5 @@ export const SOLANA_NAMES: AssetNames = {
 export function inspectSolanaTx(raw: string | Uint8Array, ctx: SolanaContext, cfg: ShieldConfig, state?: ShieldState): Decision & { actions: ProposedTx[]; request?: string | Uint8Array } {
   const bytes = typeof raw === "string" ? raw : Uint8Array.from(raw);
   const d = inspectAll(() => solanaToProposedTxs(bytes, ctx), ctx.provenance, cfg, state, () => solanaFee(bytes, ctx), SOLANA_NAMES);
-  return d.allow ? { ...d, request: bytes } : d;
+  return d.allow || d.escalate ? { ...d, request: bytes } : d;
 }

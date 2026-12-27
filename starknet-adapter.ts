@@ -351,7 +351,7 @@ export function inspectStarknetInvoke(raw: StarknetInvoke, ctx: StarknetTxContex
     const balance = ctx.feeBalance ?? BigInt(Object.entries(ctx.balances ?? {}).find(([k]) => lc(k) === feeToken)?.[1] ?? "0");
     return { chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: checked!.maxFee, balance, budget: ctx.maxSessionFee };
   });
-  return d.allow && checked ? { ...d, hash: checked.hash, request: checked.tx, calls: checked.calls } : d;
+  return (d.allow || d.escalate) && checked ? { ...d, hash: checked.hash, request: checked.tx, calls: checked.calls } : d;
 }
 
 // ---------- messages that hand the account's power to someone else (SNIP-9 outside executions, session keys) ----------
@@ -404,8 +404,10 @@ export function inspectStarknetOutsideExecution(raw: StarknetOutsideRequest, ctx
     if (state && outsideNonces.get(state)?.has(checked.execution.nonce)) throw new StarknetRefuse(`outside execution nonce ${checked.execution.nonce} was already signed in this session`);
     return starknetToProposedTxs(checked.calls, ctx);
   }, ctx.provenance, cfg, state);
-  if (!d.allow || !checked) return d;
-  if (state) { let s = outsideNonces.get(state); if (!s) outsideNonces.set(state, s = new Set()); s.add(checked.execution.nonce); }
+  if (!checked || (!d.allow && !d.escalate)) return d;
+  const c = checked, used = () => { if (state) { let s = outsideNonces.get(state); if (!s) outsideNonces.set(state, s = new Set()); s.add(c.execution.nonce); } };
+  if (d.escalate) return { ...d, hash: c.hash, request: c.execution, approve: () => { d.approve!(); used(); } };      // 0.5.1: the owner decides
+  used();
   return { ...d, hash: checked.hash, request: checked.execution };
 }
 
@@ -487,7 +489,7 @@ export function inspectStarknetArgentSessionInvoke(raw: StarknetInvoke, session:
       throw new StarknetRefuse(`call ${c.entrypoint} on ${c.contractAddress} is not a method the session allows`);
     return starknetToProposedTxs(checked.calls, ctx);
   }, ctx.provenance, cfg, state, () => ({ chain: `starknet:${hex(chainIdOf(ctx.chainId))}`, amount: checked!.maxFee, balance: feeBalanceOf(ctx, checked!.tx), budget: ctx.maxSessionFee }));
-  if (!d.allow || !checked) return d;
+  if (!checked || (!d.allow && !d.escalate)) return d;
   const hash = hex(poseidonHashMany([BigInt(checked.hash), sessionHash, felt(ctx.cacheOwnerGuid ?? 0, "cacheOwnerGuid")]));
   return { ...d, hash, transactionHash: checked.hash, request: checked.tx };
 }

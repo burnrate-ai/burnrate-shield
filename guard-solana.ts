@@ -14,6 +14,9 @@ export interface SolanaGuardOptions {
   allowMessage?: (text: string) => boolean;     // omitted = refused
   // Sign-In with Solana for this wallet is signed unless this is false or returns false for the site's domain (0.3.2).
   allowSignIn?: false | ((domain: string) => boolean);
+  // 0.5.1: asked when the Shield refuses only by rules in `config.escalate`; true = the owner agreed. Must reach the owner,
+  // never the agent. Omitted = refused.
+  onEscalate?: (reason: string, method: string) => boolean | Promise<boolean>;
 }
 
 export function guardSolana(address: string, opts: SolanaGuardOptions) {
@@ -23,14 +26,17 @@ export function guardSolana(address: string, opts: SolanaGuardOptions) {
     const ctx = await opts.context(method);
     if (ctx.wallet !== address) refuse("the context is for another wallet");
     const scratch = structuredClone(state);
-    const ok = raws.map(raw => {
+    const ok = [];
+    for (const raw of raws) {
       const d = inspectSolanaTx(raw, ctx, opts.config, scratch);
-      if (!d.allow) throw new ShieldRefusal(d);
+      // 0.5.1: refused only by rules in `config.escalate`: the owner is asked; approve() records it in the scratch session
+      if (!d.allow && !(d.escalate && d.approve && opts.onEscalate && await opts.onEscalate(d.reason, method) === true)) throw new ShieldRefusal(d);
+      if (!d.allow) d.approve!();
       const bytes = typeof d.request === "string" ? Uint8Array.from(Buffer.from(d.request, "base64")) : d.request!;
       const p = parseSolanaTransaction(bytes, ctx.lookupTables);
       if (p.version === "1") refuse("signing version 1 transactions is not supported");
-      return { bytes, at: p.sigStart + 64 * p.signers.indexOf(address), message: p.message };
-    });
+      ok.push({ bytes, at: p.sigStart + 64 * p.signers.indexOf(address), message: p.message });
+    }
     Object.assign(state, scratch);                // all of them, or none
     return ok;
   };

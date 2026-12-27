@@ -68,7 +68,7 @@ export function inspectSolanaSimulated(raw: string | Uint8Array, after: SolanaAf
     }
     return [...out, ...changes(before, later, named, target, "SOL", provenance, ctx)];
   }, ctx.provenance, capped(cfg), state, () => solanaFee(bytes, ctx), SOLANA_NAMES);
-  return d.allow ? { ...d, request: bytes } : d;
+  return d.allow || d.escalate ? { ...d, request: bytes } : d;
 }
 
 export function inspectEvmSimulated(raw: EvmTx, after: EvmAfter, ctx: EvmContext, cfg: ShieldConfig, state?: ShieldState): EvmDecision<EvmTx> {
@@ -86,5 +86,5 @@ export function inspectEvmSimulated(raw: EvmTx, after: EvmAfter, ctx: EvmContext
     if (after.code != null && after.code !== "0x") out.push({ kind: "set_code", to: /^0xef0100/i.test(after.code) ? "0x" + after.code.slice(8).toLowerCase() : "new-code", asset: "account", amount: 0n, balance: 0n, provenance });
     return markRouters([...out, ...changes(before, later, named, target, "native", provenance, ctx)], ctx);
   }, ctx.provenance, capped(cfg), state, () => evmFee(request, ctx), evmNames(ctx));
-  return d.allow ? { ...d, request } : d;
+  return d.allow || d.escalate ? { ...d, request } : d;
 }
