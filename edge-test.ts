@@ -258,7 +258,9 @@ refuses("sol checked transfer naming another mint", () => sol([spl.createTransfe
 equal("sol transfer with fee", brief(sol([spl.createTransferCheckedWithFeeInstruction(mine, mint, theirs, W, 7n, 6, 1n, [], spl.TOKEN_2022_PROGRAM_ID)])), [["spl_transfer", sh, K(mint), 7n]]);
 refuses("sol other fee instructions", () => sol([tok([mine, mint, theirs, W], [26, 0, ...u64(7), 6])]), /unsupported token instruction 26/);
 refuses("sol unsupported token instruction", () => sol([tok([mine], [7, ...u64(7)])]), /unsupported token instruction 7/);
-for (const d of [1, 16, 17, 18, 22]) equal(`sol harmless token instruction ${d}`, sol([tok([mine], [d])]).length, 0);
+for (const d of [17, 22]) equal(`sol harmless token instruction ${d}`, sol([tok([mine], [d])]).length, 0);
+// 0.4.2: InitializeAccount sets an owner the decoder now follows, so a truncated one is refused (on chain it would fail)
+for (const d of [1, 16, 18]) equal(`sol truncated InitializeAccount ${d} is refused`, (() => { try { sol([tok([mine], [d])]); return "allowed"; } catch (e) { return "refused"; } })(), "refused");
 equal("sol burn", brief(sol([spl.createBurnCheckedInstruction(mine, mint, W, 7, 6)])), [["spl_transfer", "burn:" + K(mint), K(mint), 7n]]);
 equal("sol authority removed", brief(sol([spl.createSetAuthorityInstruction(mine, W, spl.AuthorityType.CloseAccount, null)])), [["set_authority", "none", K(mint), 0n]]);
 const close = (a: PublicKey, to: PublicKey) => spl.createCloseAccountInstruction(a, to, W), wsol = spl.getAssociatedTokenAddressSync(spl.NATIVE_MINT, W), w = (amount?: bigint) => ({ tokenAccounts: { [K(wsol)]: { owner: me, mint: K(spl.NATIVE_MINT), amount, lamports: amount == null ? undefined : RENT + amount } } });

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 (2026-12-28)
+
+- Solana: SPL Token `InitializeAccount`, `InitializeAccount2` and `InitializeAccount3` were read as moving nothing, and the decoder kept the owner the context gave for the account. A transaction could close a token account the wallet knew, initialize it again for someone else, and then "move tokens between the wallet's own accounts" into it: the tokens went to the new owner and the Shield saw an internal move. The owner an initialize instruction sets is now followed, so what is sent into the account afterwards is a payment to that owner. Whether the token program lets a closed account be initialized again in the same transaction was not checked on a VM; the Shield no longer depends on it. A truncated initialize instruction is refused (it would fail on chain). Covered in `review4-test.ts` and `edge-test.ts`.
+
 ## 0.4.2 (2026-12-27)
 
 Fixes from an audit of the EVM and Solana adapters (each reproduced first, then covered in `review4-test.ts`). Anything allowed before is still allowed except what is listed here.

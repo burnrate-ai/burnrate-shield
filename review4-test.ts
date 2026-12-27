@@ -3,6 +3,9 @@
 import { encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters } from "viem";
 import { newState } from "./shield.js";
 import { evmToProposedTxs, inspectEvmTx, type EvmContext } from "./evm-adapter.js";
+import { Keypair, Transaction } from "@solana/web3.js";
+import * as spl from "@solana/spl-token";
+import { inspectSolanaTx } from "./solana-adapter.js";
 import { check, equal, finish } from "./test-util.js";
 
 const W = "0x1111111111111111111111111111111111111111", SHOP = "0x2222222222222222222222222222222222222222";
@@ -29,4 +32,21 @@ equal("audit F2: a batch payment to the shop is still read", evmToProposedTxs(ba
 // a token transfer to the wallet itself moves nothing (was refused as a payment to an unlisted payee)
 check("audit: an ERC-20 transfer to the wallet itself is allowed", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: [W, 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), true);
 check("audit: an ERC-20 transfer to someone else is still refused", inspectEvmTx({ to: USDC, value: 0n, chainId: 1, data: encodeFunctionData({ abi, functionName: "transfer", args: ["0x6666666666666666666666666666666666666666", 10n ** 6n] }) }, ctx(), cfg(), newState(0n)), false);
+
+// Solana: a token account the wallet knew, closed and initialized again in the same transaction for the thief. What is then
+// sent "between the wallet's own accounts" goes to the thief. The owner the initialize instruction sets is now followed.
+{
+  const k = (n: number) => Keypair.fromSeed(Uint8Array.from({ length: 32 }, (_, i) => (n * 31 + i) % 256)).publicKey;
+  const w = k(1), evil = k(2), shop = k(3), mint = k(4), main = k(5), spare = k(6), b = (p: any) => p.toBase58();
+  const ctxS = { wallet: b(w), provenance: "user", solBalance: 10n ** 10n, tokenAccounts: { [b(main)]: { owner: b(w), mint: b(mint), amount: 5000n }, [b(spare)]: { owner: b(w), mint: b(mint), amount: 0n, lamports: 2_039_280n } } };
+  const cfgS = { allowlist: new Set([b(shop)]), maxFractionBps: 5000 };
+  const ser = (...ix: any[]) => new Transaction({ feePayer: w, recentBlockhash: b(shop) } as any).add(...ix).serialize({ requireAllSignatures: false, verifySignatures: false }).toString("base64");
+  const send = spl.createTransferInstruction(main, spare, w, 4000n);
+  check("audit: a known token account closed, initialized again for the thief, then filled, is refused",
+    inspectSolanaTx(ser(spl.createCloseAccountInstruction(spare, w, w), spl.createInitializeAccount3Instruction(spare, mint, evil), send), ctxS, cfgS, newState(0n)), false, /not on the allowlist|allowlist/);
+  check("audit: the same with InitializeAccount2 is refused", inspectSolanaTx(ser(spl.createCloseAccountInstruction(spare, w, w), spl.createInitializeAccount2Instruction(spare, mint, evil), send), ctxS, cfgS, newState(0n)), false);
+  check("audit: the same with InitializeAccount (owner in the accounts) is refused", inspectSolanaTx(ser(spl.createCloseAccountInstruction(spare, w, w), spl.createInitializeAccountInstruction(spare, mint, evil), send), ctxS, cfgS, newState(0n)), false);
+  check("audit: moving tokens between the wallet's own accounts is still allowed", inspectSolanaTx(ser(send), ctxS, cfgS, newState(0n)), true);
+  check("audit: an account initialized for the wallet itself stays the wallet's", inspectSolanaTx(ser(spl.createInitializeAccount3Instruction(spare, mint, w), send), ctxS, cfgS, newState(0n)), true);
+}
 finish();

@@ -281,7 +281,15 @@ export function solanaToProposedTxs(raw: string | Uint8Array, ctx: SolanaContext
           out.push({ kind: "spl_transfer", to: ownerOf(acc(1)), amount: n, ...sol() });
           continue;
         }
-        case 1: case 16: case 17: case 18: case 22: continue;                // initialize account, sync native: move nothing
+        case 1: case 16: case 18: {                                          // InitializeAccount, 2, 3: owner in the accounts or the data
+          // An account the wallet knew, or closed earlier in this transaction, may be initialized again for someone else: what
+          // is sent into it later belongs to the new owner, so it is followed as theirs (audit 2026-12-27).
+          if (d[0] !== 1 && d.length < 33) throw new Error("truncated InitializeAccount instruction");
+          const owner = d[0] === 1 ? acc(2) : base58(d.subarray(1, 33));
+          known.set(acc(0), { owner, mint: acc(1), amount: 0n }); added.delete(acc(0));
+          continue;
+        }
+        case 17: case 22: continue;                                          // sync native, immutable owner: move nothing
         case 26: if (d[1] === 1) { move(acc(0), acc(2), uint(d, 2, 8), acc(1)); continue; }  // TransferCheckedWithFee
       }
       throw new Error(`unsupported token instruction ${d[0]}`);
