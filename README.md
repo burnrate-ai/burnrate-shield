@@ -5,6 +5,12 @@
 
 ![version](https://img.shields.io/badge/version-0.5.5-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
 
+**Hackathon results**
+- **2nd place, Developer Tools & Infrastructure, Zcash Build Weekend 2026:** [Shield for Zcash](https://buildz.cash/results/9bc9ff72-a22b-4ac9-9210-01022dabf9f9), a port of Shield to Zcash wallets ([repo](https://github.com/burnrate-ai/shield-zcash)). Score 86.00, 33 entries, 5 judge reviews.
+- **3rd place, Governance & Coordination, Zcash Build Weekend 2026:** [Shield Treasury](https://buildz.cash/results/e68fbb2a-cdf8-46f3-a547-53d42af4ef50), a group treasury whose AI treasurer is held to the approved budget by Shield ([repo](https://github.com/burnrate-ai/shield-treasury)). 17 entries.
+- **Solana Create:** Burnrate Vault passed Colosseum's first-round filter and won a $100 community prize ([post](https://t.me/c/1959858511/624), [post](https://t.me/c/1959858511/625); Telegram, members only).
+- Zcash judges came from Anoma, Zingo Labs, Shielded Labs, Unstoppable, ZcashMe, Project Tachyon, Overpay, Mach 34, Rotko Networks and others ([full list](https://buildz.cash/results)).
+
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
 ## Rules (`shield.ts`)
