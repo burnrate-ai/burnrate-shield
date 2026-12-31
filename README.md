@@ -11,8 +11,6 @@
 - **Superteam Kazakhstan National Hackathon** (Kazakhstan track of Colosseum's Crypto World's Fair, 80 teams): Burnrate Vault built and submitted ([verify](https://superteam.kz/en/verify/achievement/STKZ-2026-NW81WIBMBG4N), [certificate](https://burnrate-hq.vercel.app/certs/superteam-kz-burnrate-vault.pdf)).
 - Zcash judges came from Anoma, Zingo Labs, Shielded Labs, Unstoppable, ZcashMe, Project Tachyon, Overpay, Mach 34, Rotko Networks and others ([full list](https://buildz.cash/results)). Full results are [at the end ↓](#results).
 
-> **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
-
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
 ## Rules (`shield.ts`)
@@ -189,7 +187,7 @@ const d = inspectAptos({ function: "0x1::aptos_account::transfer", functionArgum
 
 **Live app:** https://burnrate-price-guard.vercel.app (Swap Inspector: real Jupiter quotes + CoinGecko data, nothing is signed) · **Demo video:** https://youtu.be/ZYcrRFGCQzw
 
-> Built for *Long Tail: a CoinGecko API Hackathon on Solana*. **New from 1 Dec 2026:** `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`, `price-guard-demo.ts` and the web app in `web/`. Pre-existing: Shield core (`shield.ts`) and the chain adapters.
+> First built in December 2026 for *Long Tail: a CoinGecko API Hackathon on Solana*. Files: `price-guard.ts`, `jupiter.ts`, `price-guard-mcp.ts`, `price-guard-test.ts`, `price-guard-demo.ts` and the web app in `web/`.
 
 An AI agent that trades will sign whatever quote its router returns. A poisoned route, a manipulated pool or a prompt-injected "buy this token" can cost it half the trade or the whole position. Shield core only saw the slippage number the agent itself reported. Price Guard recomputes it from independent market data before the agent signs:
 
