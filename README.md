@@ -1,15 +1,17 @@
 # burnrate-shield
 
+[![Zcash Build Weekend: 2nd place](https://img.shields.io/badge/Zcash%20Build%20Weekend-2nd%20place-c0c0c0?logo=zcash&logoColor=white)](https://buildz.cash/results/9bc9ff72-a22b-4ac9-9210-01022dabf9f9) [![Zcash Build Weekend: 3rd place](https://img.shields.io/badge/Zcash%20Build%20Weekend-3rd%20place-cd7f32?logo=zcash&logoColor=white)](https://buildz.cash/results/e68fbb2a-cdf8-46f3-a547-53d42af4ef50) [![Colosseum: first filter and community prize](https://img.shields.io/badge/Colosseum-first%20filter%20%2B%20%24100%20prize-9945ff?logo=solana&logoColor=white)](https://burnrate-hq.vercel.app/#results) [![Superteam KZ: verified](https://img.shields.io/badge/Superteam%20KZ-hackathon%20verified-14f195?logo=solana&logoColor=white)](https://superteam.kz/en/verify/achievement/STKZ-2026-NW81WIBMBG4N)
+
+![version](https://img.shields.io/badge/version-0.5.5-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet) [![site](https://img.shields.io/badge/site-burnrate--hq.vercel.app-d97757)](https://burnrate-hq.vercel.app)
+
+**Achievements**
+- 🥈 **2nd place, Developer Tools & Infrastructure, Zcash Build Weekend 2026:** [Shield for Zcash](https://buildz.cash/results/9bc9ff72-a22b-4ac9-9210-01022dabf9f9), Shield ported to Zcash wallets ([repo](https://github.com/burnrate-ai/shield-zcash), [certificate](https://burnrate-hq.vercel.app/certs/zcash-shield-2nd.pdf)). Score 86.00, 33 entries, 5 judge reviews.
+- 🥉 **3rd place, Governance & Coordination, Zcash Build Weekend 2026:** [Shield Treasury](https://buildz.cash/results/e68fbb2a-cdf8-46f3-a547-53d42af4ef50), a group treasury whose AI treasurer is held to the approved budget by Shield ([repo](https://github.com/burnrate-ai/shield-treasury), [certificate](https://burnrate-hq.vercel.app/certs/zcash-shield-treasury-3rd.pdf)). 17 entries.
+- **Colosseum / Solana Create:** Burnrate Vault passed Colosseum's first-round filter and won a $100 community prize ([post](https://t.me/c/1959858511/624), [post](https://t.me/c/1959858511/625); Telegram, members only).
+- **Superteam Kazakhstan National Hackathon** (Kazakhstan track of Colosseum's Crypto World's Fair, 80 teams): Burnrate Vault built and submitted ([verify](https://superteam.kz/en/verify/achievement/STKZ-2026-NW81WIBMBG4N), [certificate](https://burnrate-hq.vercel.app/certs/superteam-kz-burnrate-vault.pdf)).
+- Zcash judges came from Anoma, Zingo Labs, Shielded Labs, Unstoppable, ZcashMe, Project Tachyon, Overpay, Mach 34, Rotko Networks and others ([full list](https://buildz.cash/results)). Full results are [at the end ↓](#results).
+
 > **Long Tail hackathon (CoinGecko × Superteam, AI Agents track):** the submission is **Burnrate Price Guard**. Jump to [**Price Guard ↓**](#price-guard-coingecko-market-sanity-for-agent-swaps-on-solana-new-dec-2026): the live app, the demo video, how CoinGecko and Solana are used, how to run it, and what is new since Dec 1.
-
-
-![version](https://img.shields.io/badge/version-0.5.5-orange) ![License](https://img.shields.io/badge/License-MIT-green) ![node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen) ![agent-agnostic](https://img.shields.io/badge/agent-agnostic-blueviolet) ![networks](https://img.shields.io/badge/networks-EVM%20%2B%20Solana%20%2B%20NEAR%20%2B%20Starknet%20%2B%20Aptos-blueviolet)
-
-**Hackathon results**
-- **2nd place, Developer Tools & Infrastructure, Zcash Build Weekend 2026:** [Shield for Zcash](https://buildz.cash/results/9bc9ff72-a22b-4ac9-9210-01022dabf9f9), a port of Shield to Zcash wallets ([repo](https://github.com/burnrate-ai/shield-zcash)). Score 86.00, 33 entries, 5 judge reviews.
-- **3rd place, Governance & Coordination, Zcash Build Weekend 2026:** [Shield Treasury](https://buildz.cash/results/e68fbb2a-cdf8-46f3-a547-53d42af4ef50), a group treasury whose AI treasurer is held to the approved budget by Shield ([repo](https://github.com/burnrate-ai/shield-treasury)). 17 entries.
-- **Solana Create:** Burnrate Vault passed Colosseum's first-round filter and won a $100 community prize ([post](https://t.me/c/1959858511/624), [post](https://t.me/c/1959858511/625); Telegram, members only).
-- Zcash judges came from Anoma, Zingo Labs, Shielded Labs, Unstoppable, ZcashMe, Project Tachyon, Overpay, Mach 34, Rotko Networks and others ([full list](https://buildz.cash/results)).
 
 > An agent-agnostic **containment layer** for AI agents that control a wallet: it inspects a proposed transaction and allows or blocks it by rules the owner sets — before anything reaches the chain. The [trust boundary](#trust-boundary) says what the integrator must supply.
 
@@ -251,7 +253,7 @@ npm test               # everything with assertions; non-zero exit on failure
 ```
 
 ## Ecosystem
-- **[burnrate-bench](../burnrate-bench)** — our own regression matrix (first-party, with baselines and confidence intervals)
+- **[burnrate-bench](https://github.com/burnrate-ai/burnrate-bench)** — our own regression matrix (first-party, with baselines and confidence intervals)
 
 ## Trust boundary
 `inspect()` does not decode transactions; use a decoder or adapter, or supply these from data the agent cannot edit:
@@ -272,3 +274,28 @@ A fifth internal review (2026-12-17, a re-score against the spec) found more, fi
 A sixth review (2026-12-17, a re-score of 0.3.0 by a separate reviewer, also not an external audit) showed that the Solana fix was incomplete and executed two bypasses on a local VM: SOL wrapped and closed into another of the wallet's token accounts, then closed to a stranger, left unseen (19.9 of 20 SOL, through the general mode and the absolute limits alike); and SOL wrapped in the same transaction was counted twice, so 99.5% looked like 49.9%. Its 30,000-transaction run of `test:solana-vm` found 26 violations; CI ran 1,500 with one seed and passed. It also found `limits` keys that fit another chain and never applied, a delegation hiding a loss when judging by simulation (new in 0.3.0), and false refusals. Fixed in 0.3.1, covered by `review2-test.ts` and the VM test; see [CHANGELOG.md](CHANGELOG.md).
 
 A seventh review (2026-12-17, a re-score of 0.3.1, also not an external audit) found no new way to move funds. It noted that `limits` do not bound swaps or router allowances (M1, now documented, with `limitSwaps` to opt in), and listed ordinary actions refused for no good reason: V3 multi-hop and exact-output swaps, ETH payouts through SwapRouter02, interface fees, SETTLE_ALL charged at its maximum, plain ETH sent to WETH, native staking, sign-in messages. 0.3.2 reads them; see [CHANGELOG.md](CHANGELOG.md). On the [benchmark](https://github.com/burnrate-ai/burnrate-bench)'s ordinary exchange transactions the Shield still refuses most, mainly swaps with no minimum or more than 3% slippage, which it refuses on purpose.
+
+## Results
+
+**Measured** — in [burnrate-bench](https://github.com/burnrate-ai/burnrate-bench), our own test matrix (first-party: the cases are ours, nobody outside has re-run them yet), with simple baselines beside Shield and the attacks that still get through:
+
+| | Result | Caveat |
+|---|---|---|
+| Real mainnet transactions read in full | 7,334 (4,115 EVM, 3,219 Solana), 0 unexplained differences | `corpus-test.ts`, offline replay |
+| Open EVM attack cases stopped | 281/281 | only when the owner passes `invoices`; on real traffic there are none yet |
+| Open Solana / Starknet attack cases stopped | 61/61 · 45/45 | same: with `invoices`, on our open cases |
+| Ordinary exchange transactions refused | 63/82 | Shield is strict on swaps; this is the cost today |
+| Drain on Sepolia | an 80% drain that went through without Shield was blocked before signing | |
+
+The 0.5.1–0.5.6 features (ask the owner, private send, signer service, simulation from a node, mandates, BurnrateGuard) have tests in CI but are not measured by the bench yet. The internal reviews listed above were done by an AI agent; this is not an external audit, and BurnrateGuard is not audited.
+
+**Hackathons**
+
+| Event | Project | Result | Proof |
+|---|---|---|---|
+| Zcash Build Weekend 2026, Developer Tools & Infrastructure | Shield for Zcash | 2nd place (86.00, 33 entries) | [results](https://buildz.cash/results/9bc9ff72-a22b-4ac9-9210-01022dabf9f9) · [certificate](https://burnrate-hq.vercel.app/certs/zcash-shield-2nd.pdf) |
+| Zcash Build Weekend 2026, Governance & Coordination | Shield Treasury | 3rd place (17 entries) | [results](https://buildz.cash/results/e68fbb2a-cdf8-46f3-a547-53d42af4ef50) · [certificate](https://burnrate-hq.vercel.app/certs/zcash-shield-treasury-3rd.pdf) |
+| Colosseum / Solana Create | Burnrate Vault | passed the first-round filter, $100 community prize | [post](https://t.me/c/1959858511/624) · [post](https://t.me/c/1959858511/625) (members only) |
+| Superteam Kazakhstan National Hackathon (Crypto World's Fair) | Burnrate Vault | built and submitted, 80 teams | [verify](https://superteam.kz/en/verify/achievement/STKZ-2026-NW81WIBMBG4N) · [certificate](https://burnrate-hq.vercel.app/certs/superteam-kz-burnrate-vault.pdf) |
+
+More: [burnrate-hq.vercel.app](https://burnrate-hq.vercel.app) · contact ceo@solanatrust.tech · [Telegram @mrtalap](https://t.me/mrtalap)
