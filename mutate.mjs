@@ -1,7 +1,8 @@
 // Mutation testing: break the decision code in one place at a time and see whether the offline tests notice.
 //   node mutate.mjs --all                 every site
 //   node mutate.mjs 240 [seed]            a random sample
-//   options: --min=90 (exit 1 below this score), --files=shield.ts,evm-adapter.ts
+//   node mutate.mjs 0                     only check that the unmodified code passes
+//   options: --min=90 (exit 1 below this score), --files=shield.ts,evm-adapter.ts, --workers=4
 // Mutants listed in mutants-equivalent.json are skipped: each entry says why the behaviour cannot change.
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -12,13 +13,12 @@ import { fileURLToPath } from "node:url";
 const ROOT = dirname(fileURLToPath(import.meta.url)), OUT = join(ROOT, "mutants");
 const opt = (k, d) => process.argv.find(a => a.startsWith(`--${k}=`))?.slice(k.length + 3) ?? d;
 const TARGETS = opt("files", "shield.ts,evm-adapter.ts,solana-adapter.ts,universal-router.ts,jupiter-route.ts,simulated.ts,guard-viem.ts,guard-solana.ts,refusal.ts,near-adapter.ts,starknet-adapter.ts,aptos-adapter.ts,starknet-hash.ts,starknet-swaps.ts,starknet-lending.ts,starknet-snip12.ts").split(",");
-const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review", "review2", "review3", "review4", "review5"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review", "review2", "review3", "review4"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review", "review2", "review3"], "universal-router.ts": ["router", "review", "review3"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated", "review2"],
+const OTHER = ["chains", "audit", "guard", "decoder", "review", "review2", "review3"];
+const TESTS = { "shield.ts": ["core", "audit", "chains", "guard", "decoder", "edge", "review", "review2", "review3", "review4", "review5", "review9"], "guard-viem.ts": [...OTHER, "review5", "review9"], "guard-solana.ts": [...OTHER, "review9"], "evm-adapter.ts": ["edge", "decoder", "guard", "router", "review", "review2", "review3", "review4"], "solana-adapter.ts": ["edge", "decoder", "guard", "simulated", "router", "review", "review2", "review3"], "universal-router.ts": ["router", "review", "review3"], "jupiter-route.ts": ["router"], "simulated.ts": ["simulated", "review2"],
   "starknet-adapter.ts": ["starknet", "starknet-protocols", "starknet-messages", "chains", "audit", "starknet-corpus"], "starknet-hash.ts": ["starknet", "starknet-messages", "starknet-corpus"],
   "starknet-swaps.ts": ["starknet", "starknet-protocols", "starknet-corpus"], "starknet-lending.ts": ["starknet-protocols", "starknet-corpus"], "starknet-snip12.ts": ["starknet-messages", "starknet-corpus"] };
-const OTHER = ["chains", "audit", "guard", "decoder", "review", "review2", "review3"];
-const COPY = ["shield", "evm-adapter", "solana-adapter", "starknet-adapter", "near-adapter", "aptos-adapter", "price-guard", "jupiter", "guard-viem", "guard-solana", "refusal", "test-util",
-  "core-test", "chains-test", "audit-test", "universal-router", "jupiter-route", "simulated", "guard-test", "decoder-test", "edge-test", "router-test", "simulated-test", "review-test", "review2-test", "review3-test",
-  "starknet-hash", "starknet-swaps", "starknet-lending", "starknet-snip12", "starknet-test", "starknet-protocols-test", "starknet-messages-test", "starknet-corpus-test", "starknet-corpus-lib"].map(f => f + ".ts").concat("package.json", "fork/universal.ts", ...readdirSync(join(ROOT, "corpus")).filter(f => f.startsWith("starknet-")).map(f => "corpus/" + f));
+// Every source and test file, not a list kept by hand: a test that cannot start looks the same as a mutant it noticed.
+const COPY = [...readdirSync(ROOT).filter(f => f.endsWith(".ts")), "package.json", "fork/universal.ts", ...readdirSync(join(ROOT, "corpus")).filter(f => f.startsWith("starknet-")).map(f => "corpus/" + f)];
 const OPS = [
   [">= to >", />=/g, ">"], ["> to >=", /(?<![=>-])>(?![=>])/g, ">="], ["< to <=", /(?<![=<])<(?![=<])/g, "<="], ["<= to <", /<=/g, "<"],
   ["=== to !==", /===/g, "!=="], ["!== to ===", /!==/g, "==="], ["== to !=", /(?<![=!<>])==(?!=)/g, "!="], ["!= to ==", /!=(?!=)/g, "=="],
@@ -56,16 +56,20 @@ const run = (cwd, test) => new Promise(done => {
   p.on("close", code => { clearTimeout(timer); done(code); });
 });
 async function kill(m, dir) {
-  if (m) { const lines = readFileSync(join(ROOT, m.file), "utf8").replace(/\r\n/g, "\n").split("\n"); lines[m.line - 1] = m.after; writeFileSync(join(dir, m.file), lines.join("\n")); }
+  const lines = readFileSync(join(ROOT, m.file), "utf8").replace(/\r\n/g, "\n").split("\n"); lines[m.line - 1] = m.after; writeFileSync(join(dir, m.file), lines.join("\n"));
   let by = "";
-  for (const t of m ? TESTS[m.file] ?? OTHER : ["core", ...OTHER]) if (await run(dir, t) !== 0) { by = t; break; }
-  if (m) cpSync(join(ROOT, m.file), join(dir, m.file));
+  for (const t of TESTS[m.file] ?? OTHER) if (await run(dir, t) !== 0) { by = t; break; }
+  cpSync(join(ROOT, m.file), join(dir, m.file));
   return by;
 }
 rmSync(OUT, { recursive: true, force: true });
-const workers = Math.max(1, Math.min(availableParallelism() - 1, 12)), dirs = Array.from({ length: workers }, (_, k) => join(OUT, `w${k}`));
+const workers = Math.max(1, Math.min(availableParallelism() - 1, Number(opt("workers", 12)))), dirs = Array.from({ length: workers }, (_, k) => join(OUT, `w${k}`));
 for (const d of dirs) { mkdirSync(join(d, "fork"), { recursive: true }); mkdirSync(join(d, "corpus"), { recursive: true }); for (const f of COPY) cpSync(join(ROOT, f), join(d, f)); }
-const base = await kill(null, dirs[0]); if (base) { console.log(`the unmodified code fails ${base}-test.ts`); process.exit(1); }
+// The unmodified code must pass EVERY test used below: one that fails here would count each mutant it is given as noticed.
+const used = [...new Set(TARGETS.flatMap(f => TESTS[f] ?? OTHER))], broken = []; let b = 0;
+await Promise.all(dirs.map(async () => { while (b < used.length) { const t = used[b++]; if (await run(dirs[0], t) !== 0) broken.push(t); } }));
+if (broken.length) { console.log(`the unmodified code fails ${broken.map(t => `${t}-test.ts`).join(", ")}`); process.exit(1); }
+console.log(`the unmodified code passes ${used.length} test files: ${used.join(", ")}`);
 const stat = {}, survived = []; let i = 0;
 await Promise.all(dirs.map(async dir => { while (i < picked.length) {
   const m = picked[i++], by = await kill(m, dir), s = stat[m.file] ??= { killed: 0, all: 0 };
