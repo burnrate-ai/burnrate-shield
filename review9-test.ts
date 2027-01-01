@@ -79,6 +79,6 @@ const SHOP = "0x2222222222222222222222222222222222222222", OTHER = "0x3333333333
   { const { o, g, signed } = sol(1000n), raw = tx(150), other = tx(160), big = attempt(() => g.signTransaction(raw)); await o.until(1);
     raw.set(other); o.asked[0].answer(true); await big;
     equal("sol: bytes changed while the owner was asked are not what is signed", Buffer.from(signed[0]).equals(Buffer.from(VersionedTransaction.deserialize(tx(150)).message.serialize())), true); }
-  equal("the refusal is a ShieldRefusal", await (async () => { const s = newState(0n), d = run(pay(150n), cfg(), s); run(pay(150n), cfg({ limits: undefined }), s); try { d.approve!(); return false; } catch (e) { return e instanceof ShieldRefusal; } })(), true);
+  equal("the refusal is a ShieldRefusal that does not allow", await (async () => { const s = newState(0n), d = run(pay(150n), cfg(), s); run(pay(150n), cfg({ limits: undefined }), s); try { d.approve!(); return false; } catch (e) { return e instanceof ShieldRefusal && e.decision.allow === false; } })(), true);
   finish();
 })();

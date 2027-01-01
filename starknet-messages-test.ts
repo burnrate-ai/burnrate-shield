@@ -63,6 +63,7 @@ equal("snip-9: ANY_CALLER is the short string", ANY_CALLER, "0x414e595f43414c4c4
   equal("outside: both are asked about", [a.escalate, b.escalate], [true, true]);
   equal("outside: the first answer is taken, twice is the same answer", [err(() => a.approve!()), err(() => a.approve!())], ["ok", "ok"]);
   check("outside: the second has a nonce that is used by now", { allow: err(() => b.approve!()) === "ok", reason: err(() => b.approve!()) }, false, /nonce 0xabc was already signed/);
+  equal("outside: the refusal does not allow", (() => { try { b.approve!(); return null; } catch (e) { return (e as { decision?: { allow: boolean } }).decision?.allow; } })(), false);
   equal("outside: and is not counted", s.paid?.get(USDC)?.used, 100n);
 }
 const octx = (o: Partial<StarknetOutsideContext> = {}): StarknetOutsideContext => ({ ...base, now: NOW, callers: [RELAYER], ...o });
