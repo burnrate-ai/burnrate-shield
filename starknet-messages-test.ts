@@ -55,6 +55,16 @@ equal("snip-9: ANY_CALLER is the short string", ANY_CALLER, "0x414e595f43414c4c4
 }
 
 // ---------- outside executions
+// the owner is asked about two executions with one nonce at the same time: one answer uses the nonce up (2027-01-01)
+{
+  const s = newState(0n), k = cfg({ noAmountLimits: undefined, escalate: new Set(["limit"]), limits: { [USDC]: { perTx: 50n, perSession: 1000n } } });
+  const ask = (n: number) => inspectStarknetOutsideExecution({ caller: RELAYER, nonce: "0xabc", execute_after: NOW - 10, execute_before: NOW + 600, calls: [pay(SHOP, n)] }, { ...base, now: NOW, callers: [RELAYER] }, k, s);
+  const a = ask(100), b = ask(101);
+  equal("outside: both are asked about", [a.escalate, b.escalate], [true, true]);
+  equal("outside: the first answer is taken, twice is the same answer", [err(() => a.approve!()), err(() => a.approve!())], ["ok", "ok"]);
+  check("outside: the second has a nonce that is used by now", { allow: err(() => b.approve!()) === "ok", reason: err(() => b.approve!()) }, false, /nonce 0xabc was already signed/);
+  equal("outside: and is not counted", s.paid?.get(USDC)?.used, 100n);
+}
 const octx = (o: Partial<StarknetOutsideContext> = {}): StarknetOutsideContext => ({ ...base, now: NOW, callers: [RELAYER], ...o });
 const oe = (calls = [pay(SHOP, 100)], o: Partial<StarknetOutsideRequest> = {}): StarknetOutsideRequest => ({ caller: RELAYER, nonce: "0xabc", execute_after: NOW - 10, execute_before: NOW + 600, calls, ...o });
 const out = (r = oe(), c: Partial<StarknetOutsideContext> = {}, k: Partial<ShieldConfig> = {}, s?: ShieldState) => inspectStarknetOutsideExecution(r, octx(c), cfg(k), s);

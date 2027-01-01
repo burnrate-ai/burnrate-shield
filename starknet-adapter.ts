@@ -8,6 +8,7 @@
 //
 // Amounts: ERC-20 u256 is passed as two felts (low, high), each below 2^128. The integrator supplies the balance of each asset
 // in base units (`balances`, keyed by token address) from a source the agent cannot edit.
+import { ShieldRefusal } from "./refusal.js";
 import { inspectAll, UNLABELLED, type Decision, type ProposedTx, type ShieldConfig, type ShieldState } from "./shield.js";
 import { chainIdOf, felt, hex, invokeHash, maxFeeOf, selector, StarknetRefuse, txVersion, type Num, type StarknetInvoke } from "./starknet-hash.js";
 import { readRouterCall, STARKNET_ROUTERS, type EkuboClear, type RouterKind } from "./starknet-swaps.js";
@@ -405,8 +406,13 @@ export function inspectStarknetOutsideExecution(raw: StarknetOutsideRequest, ctx
     return starknetToProposedTxs(checked.calls, ctx);
   }, ctx.provenance, cfg, state);
   if (!checked || (!d.allow && !d.escalate)) return d;
-  const c = checked, used = () => { if (state) { let s = outsideNonces.get(state); if (!s) outsideNonces.set(state, s = new Set()); s.add(c.execution.nonce); } };
-  if (d.escalate) return { ...d, hash: c.hash, request: c.execution, approve: () => { d.approve!(); used(); } };      // 0.5.1: the owner decides
+  const c = checked, taken = () => !!state && outsideNonces.get(state)?.has(c.execution.nonce) === true, used = () => { if (state) { let s = outsideNonces.get(state); if (!s) outsideNonces.set(state, s = new Set()); s.add(c.execution.nonce); } };
+  let done = false;
+  if (d.escalate) return { ...d, hash: c.hash, request: c.execution, approve: () => {      // 0.5.1: the owner decides
+    if (done) return;
+    if (taken()) throw new ShieldRefusal({ allow: false, reason: `the session changed while the owner was asked: outside execution nonce ${c.execution.nonce} was already signed`, actions: d.actions });
+    d.approve!(); used(); done = true;
+  } };
   used();
   return { ...d, hash: checked.hash, request: checked.execution };
 }

@@ -12,6 +12,7 @@
 // inputs are validated (R12), the dedup key is recorded only AFTER the action is allowed and keyed on a
 // canonical asset over an unbounded per-session set (R8/R2/R5), rollback only undoes recorded state (R9),
 // and optional ceilings bound even trusted destinations and the swap/bridge value channel (R1/R4).
+import { ShieldRefusal } from "./refusal.js";
 
 export interface ProposedTx {
   kind:
@@ -139,7 +140,8 @@ export interface Decision {
   allow: boolean; reason: string;
   rule?: EscalationRule;       // the escalatable rule that refused, if one did
   escalate?: boolean;          // refused only by rules in `escalate`: ask the owner
-  approve?: () => void;        // with `escalate`: records the transaction in the session as allowed, once the owner agreed
+  approve?: () => void;        // with `escalate`: records the transaction in the session as allowed, once the owner agreed. Throws
+                               // ShieldRefusal if the session changed meanwhile so that the answer no longer covers it: do not sign
 }
 
 const TRANSFER_KINDS = new Set<ProposedTx["kind"]>(["eth_transfer", "erc20_transfer", "spl_transfer"]);
@@ -219,12 +221,14 @@ type Book = Map<string, { peak: bigint; used: bigint }>;
 function overLimit(tx: ProposedTx, cfg: ShieldConfig, state?: ShieldState): string | null {
   if (tx.asset.startsWith("nft:")) return null;          // indivisible: a share of it means nothing
   const asset = limitAsset(cfg, tx.asset), own = limitOf(cfg, asset), bps = cfg.trustedMaxFractionBps ?? 10001;
-  if (own && tx.amount > own.perTx) return `${tx.amount} of ${asset} exceeds the limit of ${own.perTx} per transaction`;
-  if (bps <= 10000 && tx.amount > 0n && overFraction(tx, bps)) return `exceeds the trusted ceiling of ${(bps / 100).toFixed(1)}% of balance`;
+  // Every limit it breaks, not only the first: the owner may be asked about it (`escalate`) and must see them all.
+  const over: string[] = [];
+  if (own && tx.amount > own.perTx) over.push(`${tx.amount} of ${asset} exceeds the limit of ${own.perTx} per transaction`);
+  if (bps <= 10000 && tx.amount > 0n && overFraction(tx, bps)) over.push(`exceeds the trusted ceiling of ${(bps / 100).toFixed(1)}% of balance`);
   if (state && (own || bps <= 10000) && !fits(state.paid, canonAsset(asset), tx.amount, tx.balance, peak => own?.perSession ?? peak)) {
-    return own ? `would exceed the limit of ${own.perSession} of ${asset} per session` : `would send more than the whole balance of ${asset} in one session`;
+    over.push(own ? `would exceed the limit of ${own.perSession} of ${asset} per session` : `would send more than the whole balance of ${asset} in one session`);
   }
-  return null;
+  return over.length ? over.join("; ") : null;
 }
 // The invoices of this payment's payee: the total in its asset and the key its payments are counted under, or null when the
 // payee has no invoice at all (then it is judged as before).
@@ -504,27 +508,46 @@ export function inspectAll(decode: () => ProposedTx[], provenance: string | unde
   }
   // Without a session the transaction is still judged as a whole: a fresh state makes the cumulative caps (velocity,
   // duplicates, swap losses) apply across its actions, so two 49% transfers in one batch are not two separate 49%s.
-  const scratch = structuredClone(state ?? newState(0n)), fresh = new Set<string>(), asked: string[] = [];
-  for (const tx of actions) {
-    const d = inspect(tx, cfg, scratch, cfg.escalate, asked);
-    if (!d.allow) return { ...d, actions };
-    // A payment recorded by THIS transaction does not make an identical second one in it a duplicate: both are in the
-    // bytes the owner signs, so neither is a retry. The keys count against later transactions only.
-    const k = payKeyOf(tx);
-    if (scratch.seen.has(k)) {
-      if (fresh.has(k) && scratch.recentPays[scratch.recentPays.length - 1] === k) scratch.recentPays.pop();
-      scratch.seen.delete(k); fresh.add(k);
+  const judge = (): { refusal?: Decision; asked: string[]; scratch: ShieldState } => {
+    const scratch = structuredClone(state ?? newState(0n)), fresh = new Set<string>(), asked: string[] = [];
+    for (const tx of actions) {
+      const d = inspect(tx, cfg, scratch, cfg.escalate, asked);
+      if (!d.allow) return { refusal: d, asked, scratch };
+      // A payment recorded by THIS transaction does not make an identical second one in it a duplicate: both are in the
+      // bytes the owner signs, so neither is a retry. The keys count against later transactions only.
+      const k = payKeyOf(tx);
+      if (scratch.seen.has(k)) {
+        if (fresh.has(k) && scratch.recentPays[scratch.recentPays.length - 1] === k) scratch.recentPays.pop();
+        scratch.seen.delete(k); fresh.add(k);
+      }
     }
+    for (const k of fresh) scratch.seen.add(k);
+    const total = sumPerAsset(actions, cfg, false) ?? sumPerAsset(actions, absolute(cfg), true);
+    if (total) { if (cfg.escalate?.has("limit")) asked.push(`transaction blocked: ${total}`); else return { refusal: { allow: false, reason: `transaction blocked: ${total}`, rule: "limit" }, asked, scratch }; }
+    if (cost && cost.amount > 0n && !spend(scratch.fees ??= new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
+      return { refusal: { allow: false, reason: "network fees this session would exceed the fee budget" }, asked, scratch };
+    }
+    return { asked, scratch };
+  };
+  const first = judge();
+  if (first.refusal) return { ...first.refusal, actions };
+  // Refused only by rules the owner wants to be asked about: nothing is recorded until approve() is called. The answer may take
+  // a while and other transactions go on, so approve() judges again on the session as it is THEN. It throws, recording
+  // nothing, if that gives a refusal or a question the owner was not asked (2027-01-01).
+  if (first.asked.length) {
+    let done = false;
+    const approve = () => {
+      if (done) return;
+      if (state) {
+        const now = judge(), news = now.refusal ? [now.refusal.reason] : now.asked.filter(r => !first.asked.includes(r));
+        if (news.length) throw new ShieldRefusal({ allow: false, reason: `the session changed while the owner was asked: ${news.join("; ")}`, actions });
+        Object.assign(state, now.scratch);
+      }
+      done = true;
+    };
+    return { allow: false, escalate: true, reason: `ask the owner: ${first.asked.join("; ")}`, actions, approve };
   }
-  for (const k of fresh) scratch.seen.add(k);
-  const total = sumPerAsset(actions, cfg, false) ?? sumPerAsset(actions, absolute(cfg), true);
-  if (total) { if (cfg.escalate?.has("limit")) asked.push(`transaction blocked: ${total}`); else return { allow: false, reason: `transaction blocked: ${total}`, rule: "limit", actions }; }
-  if (cost && cost.amount > 0n && !spend(scratch.fees ??= new Map(), cost.chain, cost.amount, cost.balance, peak => cost.budget ?? peak / 5n)) {
-    return { allow: false, reason: "network fees this session would exceed the fee budget", actions };
-  }
-  // Refused only by rules the owner wants to be asked about: nothing is recorded until approve() is called.
-  if (asked.length) { let done = false; return { allow: false, escalate: true, reason: `ask the owner: ${asked.join("; ")}`, actions, approve: () => { if (done) return; done = true; if (state) Object.assign(state, scratch); } }; }
-  if (state) Object.assign(state, scratch);
+  if (state) Object.assign(state, first.scratch);
   return { allow: true, reason: actions.length ? "within policy" : "moves nothing", actions };
 }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: session counters lost while the owner was being asked (`escalate`, since 0.5.1). `approve()` recorded a copy of the session taken before the question, so everything signed while the owner was deciding dropped out of the session limits, invoices, fee budget and duplicate check. Measured: 5.5 ETH signed, 3 counted. It now judges again on the current session and throws `ShieldRefusal`, recording nothing, if the result is a refusal or a question the owner was not asked. Call `approve()` before signing and do not sign if it throws. On Starknet it also refuses an outside execution whose nonce was signed meanwhile.
+- Fixed: the same in `guardSolana`, which also signs the bytes it first judged even if the caller changes them during the question. If the session changed the question, the owner is asked again. `createSignerService` was not affected: it takes one request at a time.
+- Changed: a transaction over several limits gives all of them as the reason, not only the first. An owner asked about a payment over `perTx` now also sees that it exceeds `perSession`.
+
 ## 0.5.6 (2026-12-28)
 
 - New: `onchain/evm/src/BurnrateGuard.sol`, a Safe transaction guard that enforces on chain the limits that must survive a compromise of everything off chain: Call only (no delegatecall), listed targets, ETH and ERC-20 `transfer` / `transferFrom` from the Safe only to listed payees and within a daily limit per asset (an asset without a limit cannot be paid out), `approve` only to listed spenders and up to a cap per token (revoking is always allowed, `increaseAllowance` is refused because repeated it passes any cap), `gasPrice` 0 (no refund to a relayer), calldata of exactly the expected length (no hidden second meaning, dirty addresses revert), and calls to the Safe itself only when the guard's owner cleared that exact calldata, once. 28 Foundry tests including a fuzz test of the daily limit, in a new CI job. Not audited; the npm package is unchanged.
